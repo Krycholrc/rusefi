@@ -1,5 +1,6 @@
 package com.rusefi.ui.console;
 
+import com.rusefi.ui.widgets.QuickAssist;
 import com.rusefi.ui.widgets.TuningIcons;
 import com.devexperts.logging.Logging;
 import com.formdev.flatlaf.FlatClientProperties;
@@ -23,6 +24,7 @@ import com.rusefi.core.net.PropertiesHolder;
 import com.rusefi.core.ui.AutoupdateUtil;
 import com.rusefi.io.*;
 import com.rusefi.io.tcp.BinaryProtocolServer;
+import com.rusefi.io.tcp.LocalReadOnlyEcuServer;
 import com.rusefi.core.FindFileHelper;
 import com.rusefi.core.RusEfiSignature;
 import com.rusefi.core.SignatureHelper;
@@ -47,6 +49,10 @@ import java.awt.*;
 import java.awt.event.ActionListener;
 import java.awt.event.KeyEvent;
 import java.io.File;
+import java.io.IOException;
+import java.net.URI;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.BiConsumer;
@@ -268,6 +274,8 @@ public class MainFrame {
      * @see StartupFrame
      */
     private final FrameHelper frame;
+    private LocalReadOnlyEcuServer localSupport;
+    private LocalSupportPairingDialog supportDialog;
 
     public final ConnectionStatusLogic.Listener listener;
 
@@ -285,6 +293,8 @@ public class MainFrame {
     private JMenuItem updateEcuItem;
     private BinaryLoggingMenu binaryLoggingMenu;
     private JMenu toolsMenu;
+    private final List<JMenuItem> toolTabItems = new ArrayList<>();
+    private boolean toolTabsAllowed = true;
     private ShortcutsDialog shortcutsDialog;
     private TitleBarPanel titleBarPanel;
     private Runnable updateEcuAction;
@@ -305,6 +315,7 @@ public class MainFrame {
     private boolean installerAnnouncementShown;
     private final JPanel installerBannerHost = new JPanel(new BorderLayout());
     private final JPanel softwareUpdateBannerHost = new JPanel(new BorderLayout());
+    private final JPanel remoteSupportBannerHost = new JPanel(new BorderLayout());
     private FrameOverlay activeOverlay;
     private FrameOverlay configErrorOverlay;
     private final ConfigErrorOverlayController configErrorController = new ConfigErrorOverlayController(
@@ -471,6 +482,13 @@ public class MainFrame {
         });
         actionsMenu.add(updateEcuItem);
 
+        if (UiProperties.isRemoteConnectionEnabled() && !consoleUI.uiContext.isRemoteOperator()) {
+            JMenuItem supportItem = new JMenuItem("Get Support Codes…");
+            supportItem.addActionListener(e -> showSupport());
+            actionsMenu.addSeparator();
+            actionsMenu.add(supportItem);
+        }
+
         menuBar.add(actionsMenu);
 
         binaryLoggingMenu = new BinaryLoggingMenu(consoleUI.uiContext, frame.getFrame(),
@@ -481,11 +499,11 @@ public class MainFrame {
         // choice, driven by this menu
         consoleUI.uiContext.recordButtonFactory = () -> ProfileButton.withRecordButton(binaryLoggingMenu);
 
-        // filled by setToolTabs(); hidden while there is nothing to open
+        // tool tabs from setToolTabs(), plus Quick Assist on Windows; hidden while there is nothing to open
         toolsMenu = new JMenu("Tools");
         toolsMenu.setMnemonic(KeyEvent.VK_T);
-        toolsMenu.setVisible(false);
         menuBar.add(toolsMenu);
+        rebuildToolsMenu();
 
         menuBar.add(new MenuBarDivider());
 
@@ -572,16 +590,38 @@ public class MainFrame {
 
     /** One Tools menu item per tab kept out of the main tab row; choosing it opens that tab. */
     public void setToolTabs(ToolTabs toolTabs) {
-        toolsMenu.removeAll();
+        toolTabItems.clear();
         for (String title : toolTabs.getTitles()) {
             JMenuItem item = new JMenuItem(title);
             item.setIcon(TabbedPanel.loadTabIcon(title));
             item.setMnemonic(title.charAt(0));
             item.setToolTipText("Open the " + title + " tab");
             item.addActionListener(e -> toolTabs.open(title));
+            toolTabItems.add(item);
+        }
+        rebuildToolsMenu();
+    }
+
+    /** Tool tab items, then on Windows the Quick Assist item, which stays usable while flashing. */
+    private void rebuildToolsMenu() {
+        toolsMenu.removeAll();
+        for (JMenuItem item : toolTabItems) {
             toolsMenu.add(item);
         }
+        if (OsUtil.isWindows()) {
+            if (!toolTabItems.isEmpty()) {
+                toolsMenu.addSeparator();
+            }
+            toolsMenu.add(QuickAssist.createMenuItem(frame.getFrame()));
+        }
         toolsMenu.setVisible(toolsMenu.getItemCount() > 0);
+        updateToolTabItemsEnabled();
+    }
+
+    private void updateToolTabItemsEnabled() {
+        for (JMenuItem item : toolTabItems) {
+            item.setEnabled(toolTabsAllowed);
+        }
     }
 
     public void setExitRequestHandler(Consumer<Runnable> exitRequestHandler) {
@@ -953,11 +993,33 @@ public class MainFrame {
         JPanel wrapper = new JPanel(new BorderLayout());
         JPanel banners = new JPanel();
         banners.setLayout(new BoxLayout(banners, BoxLayout.Y_AXIS));
+        if (consoleUI.uiContext.isRemoteOperator()) {
+            installRemoteSupportBanner();
+            banners.add(remoteSupportBannerHost);
+        }
         banners.add(softwareUpdateBannerHost);
         banners.add(installerBannerHost);
         wrapper.add(banners, BorderLayout.NORTH);
         wrapper.add(content, BorderLayout.CENTER);
         return wrapper;
+    }
+
+    private void installRemoteSupportBanner() {
+        JLabel origin = new JLabel("REMOTE ECU");
+        origin.setFont(origin.getFont().deriveFont(Font.BOLD));
+        JLabel status = new JLabel(consoleUI.uiContext.getRemoteSupportStatus());
+        JButton detach = new JButton("Detach");
+        detach.addActionListener(e -> consoleUI.uiContext.closeRemoteSupportSession());
+        JPanel contents = new JPanel(new BorderLayout(12, 0));
+        contents.setBorder(BorderFactory.createEmptyBorder(6, 12, 6, 12));
+        contents.add(origin, BorderLayout.WEST);
+        contents.add(status, BorderLayout.CENTER);
+        contents.add(detach, BorderLayout.EAST);
+        remoteSupportBannerHost.add(contents, BorderLayout.CENTER);
+        remoteSupportBannerHost.setVisible(true);
+        consoleUI.uiContext.addRemoteSupportStatusListener(message ->
+            SwingUtilities.invokeLater(() -> status.setText(message)));
+        refreshFirmwareUpdateExclusion();
     }
 
     private void showOverlay(FrameOverlay overlay) {
@@ -1159,13 +1221,15 @@ public class MainFrame {
                 // this would repaint status label
                 AutoupdateUtil.trueLayoutAndRepaint(tabbedPane.tabbedPane);
                 if (isFirmwareUpdateConnectionReady(status)) {
-                    LocalDateTime dateTime = LocalDateTime.now(ZoneOffset.systemDefault());
-                    String isoDateTime = dateTime.format(DateTimeFormatter.ISO_LOCAL_DATE_TIME);
-                    consoleUI.uiContext.getLinkManager().execute(() -> consoleUI.uiContext.getCommandQueue().write(IoUtil.getSetCommand(Integration.CMD_DATE) +
-                                    " " + isoDateTime, CommandQueue.DEFAULT_TIMEOUT,
-                            InvocationConfirmationListener.VOID, false));
+                    if (!consoleUI.uiContext.isRemoteOperator() && shouldSyncEcuTime()) {
+                        LocalDateTime dateTime = LocalDateTime.now(ZoneOffset.systemDefault());
+                        String isoDateTime = dateTime.format(DateTimeFormatter.ISO_LOCAL_DATE_TIME);
+                        consoleUI.uiContext.getLinkManager().execute(() -> consoleUI.uiContext.getCommandQueue().write(IoUtil.getSetCommand(Integration.CMD_DATE) +
+                                        " " + isoDateTime, CommandQueue.DEFAULT_TIMEOUT,
+                                InvocationConfirmationListener.VOID, false));
+                    }
                     BinaryProtocol bp = consoleUI.uiContext.getBinaryProtocol();
-                    if (bp != null && bp.signature != null) {
+                    if (!consoleUI.uiContext.isRemoteOperator() && bp != null && bp.signature != null) {
                         maybeShowInstallerAnnouncement();
                         requestFirmwareUpdateCheck(false);
                     }
@@ -1188,11 +1252,16 @@ public class MainFrame {
             // Splash already did connectAndReadConfiguration. Running it again would re-open the
             // already-open serial port and fail. Run only the post-connect setup here.
             ConnectionWatchdog.init(linkManager);
-            SwingUtilities.invokeLater(() -> {
-                tabbedPane.logsManager.showContent();
-                new BinaryProtocolServer().start(linkManager);
-            });
-            if (existingBp.signature != null) {
+            if (!consoleUI.uiContext.isRemoteOperator()) {
+                startLocalSupport(linkManager);
+                SwingUtilities.invokeLater(() -> {
+                    tabbedPane.logsManager.showContent();
+                    new BinaryProtocolServer().start(linkManager);
+                });
+            } else {
+                SwingUtilities.invokeLater(() -> tabbedPane.logsManager.showContent());
+            }
+            if (!consoleUI.uiContext.isRemoteOperator() && existingBp.signature != null) {
                 maybeShowInstallerAnnouncement();
                 requestFirmwareUpdateCheck(false);
             }
@@ -1214,16 +1283,20 @@ public class MainFrame {
                 @Override
                 public void onConnectionEstablished() {
                     ConnectionWatchdog.init(linkManager);
-
-                    SwingUtilities.invokeLater(() -> {
-//                    tabbedPane.settingsTab.showContent(linkManager);
-                        tabbedPane.logsManager.showContent();
-                        /**
-                         * todo: we are definitely not handling reconnect properly, no code to shut down old instance of server
-                         * before launching new instance
-                         */
-                        new BinaryProtocolServer().start(linkManager);
-                    });
+                    if (!consoleUI.uiContext.isRemoteOperator()) {
+                        startLocalSupport(linkManager);
+                        SwingUtilities.invokeLater(() -> {
+                            // tabbedPane.settingsTab.showContent(linkManager);
+                            tabbedPane.logsManager.showContent();
+                            /**
+                             * todo: we are definitely not handling reconnect properly, no code to shut down old instance of server
+                             * before launching new instance
+                             */
+                            new BinaryProtocolServer().start(linkManager);
+                        });
+                    } else {
+                        SwingUtilities.invokeLater(() -> tabbedPane.logsManager.showContent());
+                    }
 
                 }
             });
@@ -1238,6 +1311,57 @@ public class MainFrame {
             }
         });
         binaryLoggingMenu.refresh();
+    }
+
+    static boolean shouldSyncEcuTime() {
+        return System.getProperty("rusefi.supportRelayUrl") == null;
+    }
+
+    private synchronized void startLocalSupport(LinkManager linkManager) {
+        String configuredPort = System.getProperty("rusefi.localSupportPort");
+        if (configuredPort == null || localSupport != null) {
+            return;
+        }
+        try {
+            int port = Integer.parseInt(configuredPort);
+            if (port < 1 || port > 65535) {
+                throw new IllegalArgumentException("Invalid local support port");
+            }
+            localSupport = new LocalReadOnlyEcuServer(linkManager, port);
+            log.info("Read-only local ECU support on 127.0.0.1:" + localSupport.getLocalPort());
+        } catch (IOException | IllegalArgumentException e) {
+            log.warn("Cannot start read-only local ECU support: " + e);
+        }
+    }
+
+    private void showSupport() {
+        if (supportDialog != null) {
+            supportDialog.toFront();
+            return;
+        }
+        LinkManager linkManager = consoleUI.uiContext.getLinkManager();
+        BinaryProtocol protocol = linkManager.getBinaryProtocol();
+        if (protocol == null || protocol.isClosed() || protocol.getControllerConfiguration() == null) {
+            JOptionPane.showMessageDialog(frame.getFrame(), "Connect to the ECU before requesting support.");
+            return;
+        }
+        String origin = System.getProperty("rusefi.supportRelayUrl");
+        if (origin == null) {
+            JOptionPane.showMessageDialog(frame.getFrame(),
+                "Start a local relay and set -Drusefi.supportRelayUrl=http://localhost:<port>.");
+            return;
+        }
+        try {
+            if (localSupport == null) {
+                localSupport = new LocalReadOnlyEcuServer(linkManager, 0);
+            }
+            URI backend = URI.create(origin);
+            supportDialog = new LocalSupportPairingDialog(frame.getFrame(), backend, localSupport, consoleUI,
+                () -> supportDialog = null);
+            supportDialog.setVisible(true);
+        } catch (IOException | IllegalArgumentException e) {
+            JOptionPane.showMessageDialog(frame.getFrame(), "Could not start ECU support: " + e.getMessage());
+        }
     }
 
     public void setTuneActions(Action loadAction, Action saveAction, Action saveAsAction) {
@@ -1315,26 +1439,29 @@ public class MainFrame {
         Action saveAction = saveTuneItem.getAction();
         Action saveAsAction = saveTuneAsItem.getAction();
         boolean applicationActionsAllowed = !firmwareUpdateInProgress && !unsupportedEcuBlocking;
-        loadTuneItem.setEnabled(applicationActionsAllowed && loadAction != null && loadAction.isEnabled());
+        boolean localTuneReplacementAllowed = applicationActionsAllowed && !consoleUI.uiContext.isRemoteOperator();
+        loadTuneItem.setEnabled(localTuneReplacementAllowed && loadAction != null && loadAction.isEnabled());
         saveTuneItem.setEnabled(applicationActionsAllowed && saveAction != null && saveAction.isEnabled());
         saveTuneAsItem.setEnabled(applicationActionsAllowed && saveAsAction != null && saveAsAction.isEnabled());
         Action restorePointAction = createRestorePointItem.getAction();
-        createRestorePointItem.setEnabled(applicationActionsAllowed && restorePointAction != null
+        createRestorePointItem.setEnabled(localTuneReplacementAllowed && restorePointAction != null
             && restorePointAction.isEnabled());
         Action restorePointsAction = restorePointsItem.getAction();
-        restorePointsItem.setEnabled(applicationActionsAllowed && restorePointsAction != null
+        restorePointsItem.setEnabled(localTuneReplacementAllowed && restorePointsAction != null
             && restorePointsAction.isEnabled());
-        updateSoftwareItem.setEnabled(applicationActionsAllowed && updateSoftwareAvailable);
+        boolean firmwareActionsAllowed = applicationActionsAllowed && !consoleUI.uiContext.isRemoteOperator();
+        updateSoftwareItem.setEnabled(firmwareActionsAllowed && updateSoftwareAvailable);
         // DevicePane disables these tabs while flashing; a tab opened now would miss that
-        toolsMenu.setEnabled(applicationActionsAllowed);
+        toolTabsAllowed = firmwareActionsAllowed;
+        updateToolTabItemsEnabled();
         BinaryProtocol bp = consoleUI.uiContext.getBinaryProtocol();
         boolean firmwareConnectionReady = isFirmwareUpdateConnectionReady(ConnectionStatusLogic.INSTANCE.getValue());
-        checkEcuUpdateItem.setEnabled(applicationActionsAllowed
+        checkEcuUpdateItem.setEnabled(firmwareActionsAllowed
             && !firmwareUpdateCheckInProgress
             && firmwareConnectionReady
             && bp != null
             && bp.signature != null);
-        updateEcuItem.setEnabled(applicationActionsAllowed
+        updateEcuItem.setEnabled(firmwareActionsAllowed
             && !firmwareUpdateCheckInProgress
             && firmwareConnectionReady
             && updateEcuAvailable);
@@ -1408,6 +1535,15 @@ public class MainFrame {
     }
 
     private void windowClosedHandler() {
+        if (consoleUI.uiContext.isRemoteOperator()) {
+            consoleUI.uiContext.closeRemoteSupportSession();
+        }
+        if (supportDialog != null) {
+            supportDialog.close();
+        }
+        if (localSupport != null) {
+            localSupport.close();
+        }
         consoleUI.closeAssistant();
         configErrorSubscription.remove();
         configErrorHealTimer.stop();

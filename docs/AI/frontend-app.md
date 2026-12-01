@@ -102,6 +102,16 @@ selected port unless the user has disconnected intentionally. A reconnect
 is a new protocol negotiation and configuration read, not simply a repaint
 of cached values.
 
+For a local two-Console read-only session, starting the USB-owning Console with
+`-Drusefi.localSupportPort=2391` exposes its ECU on `127.0.0.1:2391` for one
+second Console. [`LocalReadOnlyEcuServer`](../../java_console/io/src/main/java/com/rusefi/io/tcp/LocalReadOnlyEcuServer.java)
+forwards supported read requests on the owning LinkManager's communication
+executor, without reopening USB. The second Console can connect to that
+address through its normal TCP connector. Writes, burns, and unknown commands
+close the support connection rather than reporting a false success. This
+loopback-only path is not the legacy state-backed proxy at port 2390 and is
+not an internet relay or a firmware-update transport.
+
 The live connection proceeds in this order:
 
 1. Open a transport stream and exchange a HELLO command to obtain the
@@ -180,7 +190,10 @@ The tune image has several distinct meanings:
 
 The [`TuningToolbarWidget`](../../java_console/ui/src/main/java/com/rusefi/ui/widgets/tune/TuningToolbarWidget.java)
 owns Undo, Redo, Discard, Load, Save, and Burn controls. Edits are grouped
-into undo steps after a short idle period. A separate short debounce sends
+into undo steps after a short idle period (`IDLE_TIMEOUT_MS`). One-shot edits
+end the current step before and after themselves (`flushBeforeNavigate`,
+`[tag:undo_boundary]`), so each one is its own step even when it follows
+another quickly. A separate short debounce sends
 a snapshot of the working image to the ECU while connected.
 `BinaryProtocol.uploadChangesWithoutBurn` compares it with the ECU image and
 writes only changed byte ranges to ECU RAM. The engine can respond to those
@@ -192,6 +205,67 @@ Discard restores the last loaded or burned baseline in the editor. The
 toolbar's pending-change state is about that baseline, not whether a separate
 `.msq` file has been saved. A lost connection before a burn can therefore
 leave local edits that have not been persisted on the ECU.
+
+### Re-binning table axes
+
+The table editor's **Rebin…** button
+([`RebinPanel`](../../java_console/ui/src/main/java/com/rusefi/ui/widgets/tune/RebinPanel.java),
+`TuningTableView.applyRebin`) moves a table's axis breakpoints and recalculates
+every value. The new values come from a lookup into the old table, so the engine
+sees the same value at every operating point. Points to keep in mind:
+
+- **Breakpoint count is fixed** by the INI array size. A re-bin moves breakpoints;
+  it cannot add them.
+- **Firmware parity** ([`TableRebin`](../../java_console/ui/src/main/java/com/rusefi/ui/widgets/tune/TableRebin.java),
+  `[tag:rebin_firmware_lookup]`): the lookup follows `priv::getBin` and
+  `interpolate2d`/`interpolate3d` in `rusefi/interpolation.h`. Off-scale points take
+  the edge value, and the bin search is the same linear search. Change both
+  together.
+- **Stored breakpoints**: new breakpoints are first rounded to the axis storage
+  and then checked again, because rounding can merge neighbours. Values are
+  resampled at those stored breakpoints. The dialog lists axes low to high as
+  stored, whatever the flip/invert display options.
+- **One edit**: axes and values are written together, as one `onEdit` and one undo
+  step. Invalid input writes nothing. Axes fixed in the INI (PC variables) and
+  read-only views cannot be re-binned.
+- **Shared axes** (`[tag:rebin_shared_axes]`): axis arrays are shared, for example
+  by the 12 ignition/fuel trim cylinders, and VE with both LTFT banks. Other
+  tables using a changed axis are re-binned in the same edit when their values are
+  in the same tune page and their axes fit. The others are listed in the dialog as
+  no longer lining up: learned LTFT on another page, and curves using the axis as
+  X. Other table views on the same page reload through
+  `setOnSharedTablesEdit`/`reloadFromImage`; other windows refresh on any edit.
+
+### Editing tables from the keyboard
+
+The table editor
+([`TuningTableView`](../../java_console/ui/src/main/java/com/rusefi/ui/widgets/tune/TuningTableView.java))
+is built so a tuner selects cells with the mouse and does everything else with
+keys. The user-facing key list is `ShortcutsDialog`. The rules behind it:
+
+- **Δ operations.** The Δ field drives `+ − × ÷ =` (`DeltaOperation`). The
+  keys are bound as typed characters, with and without Shift, so the main
+  keyboard and the numpad work on any layout. While a cell is being typed into,
+  `+`/`-` are the number's sign and `* / =` are ignored. Δ defaults to 1 and is
+  stored per table as `delta` in the same preferences node as the flip/invert
+  options. D focuses Δ; Enter or Esc there returns to the grid. Field, buttons
+  and keys live in `DeltaControls`, shared with the curve editor (`CurveWidget`),
+  where they change the selected Y values only, within the field limits; the
+  curve's Δ is stored under its curve id.
+  The curve grid keeps JTable's start-editing-on-any-key so typing replaces a
+  value, but not for the Δ keys and D (`DeltaControls.isDeltaKey`,
+  `[tag:delta_keys_no_cell_edit]`): their key press would open the editor before
+  the typed character reaches its binding. The table grid has autostart off.
+- **Letter shortcuts work only with grid focus.** H, V, I, S and D are bound in
+  the table's `WHEN_FOCUSED` map, not on the panel, so typing in Δ or an axis
+  editor never triggers them.
+- **One-shot operations end the undo step.** Δ operations, interpolate,
+  smooth and paste commit through `commitDiscreteEdit`. It runs the
+  `setOnUndoBoundary` hook before and after the edit. The hook reaches
+  `TuningPane` through `CalibrationDialogWidget` and
+  `CalibrationPanelWorkspace`, for detached panels too. A new one-shot table
+  action must use it. Typed digits and wheel steps must not: their idle
+  grouping keeps a typed number or a scroll as one step.
 
 ### Loading, saving, and compatibility
 
@@ -279,9 +353,27 @@ the available Start or Stop action.
 
 When Save tune is selected, the menu first reads a tune snapshot, saves
 a dated `.msq` beside the log, and includes the tune bytes in the binary
-log. Recording begins only if that snapshot succeeds and the same live
-connection is still present. Turning off Save tune starts logging without
-that preparatory tune read.
+log. Recording begins only if the same live connection is still present
+after that step: same `BinaryProtocol`, status `CONNECTED`, and its stream
+not closed (the status can lag a link that has already closed). If the
+link is still up but the tune read failed or its `.msq` could not be
+written, recording starts without the tune. If the link is gone, nothing
+is recorded. Either outcome is reported with a non-modal warning above
+`RecordButton` (headline plus a hint on what to do), never an error
+dialog; the technical cause goes to the console log. Turning off Save tune
+starts logging without that preparatory tune read.
+
+The tune read shares the single link thread with gauge polling, so on a
+slow link it can wait in that queue. While it is pending the logging
+button reads "Reading tune…" and the menu's Start becomes Skip Tune and
+Start. A click, Ctrl+S or that item records at once without the tune,
+while Stop cancels the whole start. If the read is still pending after 3 s
+(`RecordButton.SKIP_HINT_MILLIS`), a hint popup above the button offers
+"Start without tune". It closes once the read ends or recording starts. Start gives the read 15 s
+(`TUNE_READ_TIMEOUT_SECONDS`) before falling back to recording without
+it. Skipping, stopping or a timeout interrupts the worker.
+`TuneSnapshot.read` then requests no further pages, so the link is free
+for the recording after the page in flight.
 
 SensorLogger uses the INI's datalog labels where available and includes
 other raw scalar or enum output fields so incomplete INI datalog sections

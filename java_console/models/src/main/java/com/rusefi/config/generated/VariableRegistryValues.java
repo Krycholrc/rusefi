@@ -1556,7 +1556,6 @@ public class VariableRegistryValues {
 	public static final int SentInput_INPUT6 = 6;
 	public static final int SentInput_INPUT7 = 7;
 	public static final int SentInput_NONE = 0;
-	public static final int SIGNATURE_HASH = 1986166914;
 	public static final String SIMULATOR_TUNE_BIN_FILE_NAME = "generated/simulator_tune_image.bin";
 	public static final String SIMULATOR_TUNE_BIN_FILE_NAME_PREFIX = "generated/simulator_tune_image";
 	public static final String SIMULATOR_TUNE_BIN_FILE_NAME_SUFFIX = ".bin";
@@ -1679,7 +1678,8 @@ public class VariableRegistryValues {
 	public static final int trigger_type_e_TT_BENELLI_TRE = 21;
 	public static final int trigger_type_e_TT_BMW_VANOS_RELUCTOR = 98;
 	public static final int trigger_type_e_TT_CHRYSLER_NGC_36_2_2 = 30;
-	public static final int trigger_type_e_TT_CHRYSLER_PHASER = 90;
+	public static final int trigger_type_e_TT_CHRYSLER_PHASER_v6 = 103;
+	public static final int trigger_type_e_TT_CHRYSLER_PHASER_v8 = 90;
 	public static final int trigger_type_e_TT_CUSTOM_1 = 88;
 	public static final int trigger_type_e_TT_CUSTOM_2 = 89;
 	public static final int trigger_type_e_TT_DAIHATSU_3_CYL = 6;
@@ -1752,7 +1752,7 @@ public class VariableRegistryValues {
 	public static final int trigger_type_e_TT_TOOTHED_WHEEL_60_2 = 8;
 	public static final int trigger_type_e_TT_TOYOTA_3_TOOTH_UZ = 91;
 	public static final int trigger_type_e_TT_TRI_TACH = 53;
-	public static final int trigger_type_e_TT_UNUSED = 103;
+	public static final int trigger_type_e_TT_UNUSED = 104;
 	public static final int trigger_type_e_TT_VIPER_V10_CRANK = 96;
 	public static final int trigger_type_e_TT_VVT_BARRA_3_PLUS_1 = 56;
 	public static final int trigger_type_e_TT_VVT_BOSCH_QUICK_START = 47;
@@ -1896,7 +1896,7 @@ public class VariableRegistryValues {
 	public static final int TS_RESPONSE_UNRECOGNIZED_COMMAND = 0x83;
 	public static final int TS_SCATTER_OFFSETS_COUNT = 128;
 	public static final char TS_SET_LOGGER_SWITCH = 'l';
-	public static final String TS_SIGNATURE = "rusEFI master.2026.11.26.f429-discovery.1986166914";
+	public static final String TS_SIGNATURE = "rusEFI master.2026.12.01.f429-discovery.2564420748";
 	public static final char TS_SIMULATE_CAN = '>';
 	public static final char TS_TEST_COMMAND = 't';
 	public static final int TS_TOTAL_OUTPUT_SIZE = 2248;
@@ -1964,7 +1964,8 @@ public class VariableRegistryValues {
 	public static final int vvt_mode_e_VVT_BARRA_3_PLUS_1 = 8;
 	public static final int vvt_mode_e_VVT_BMW_VANOS_RELUCTOR = 17;
 	public static final int vvt_mode_e_VVT_BOSCH_QUICK_START = 5;
-	public static final int vvt_mode_e_VVT_CHRYSLER_PHASER = 14;
+	public static final int vvt_mode_e_VVT_CHRYSLER_PHASER_v6 = 36;
+	public static final int vvt_mode_e_VVT_CHRYSLER_PHASER_V8 = 14;
 	public static final int vvt_mode_e_VVT_CUSTOM_1 = 29;
 	public static final int vvt_mode_e_VVT_CUSTOM_2 = 30;
 	public static final int vvt_mode_e_VVT_CUSTOM_25 = 25;

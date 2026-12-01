@@ -23,6 +23,7 @@ import com.rusefi.tools.TunerStudioHelper;
 import com.rusefi.ui.BasicLogoHelper;
 import com.rusefi.ui.LogoHelper;
 import com.rusefi.ui.UIContext;
+import com.rusefi.ui.RemoteSupportOperatorSession;
 import com.rusefi.ui.console.AppearanceMenu;
 import com.rusefi.ui.plugins.StartupTabProvider;
 import com.rusefi.ui.logview.LogViewerHost;
@@ -51,6 +52,7 @@ import com.rusefi.ui.widgets.StatusPanel;
 import com.rusefi.ui.widgets.JoinedButtons;
 import com.rusefi.ui.widgets.ToolbarStrip;
 import com.rusefi.ui.widgets.ToolButtons;
+import com.rusefi.ui.widgets.QuickAssist;
 import com.rusefi.ui.widgets.CommandIcon;
 import net.miginfocom.swing.MigLayout;
 import org.jetbrains.annotations.NotNull;
@@ -81,6 +83,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import java.net.URI;
 
 import static com.devexperts.logging.Logging.getLogging;
 import static com.rusefi.SerialPortType.EcuWithOpenblt;
@@ -172,6 +175,7 @@ public class StartupFrame {
     private boolean iniSearchPending;
     private final StatusAnimation status;
     private final JButton connectButton = new JButton("Connect");
+    private final JButton attachRemoteButton = new JButton("Attach to Remote ECU…");
     private final JButton openLogButton = new JButton("Open data log…");
     private ProgramSelector selector;
     private boolean firstTimeAutoConnect = true;
@@ -250,7 +254,15 @@ public class StartupFrame {
         }, SCANNING_PORTS);
 
         frame = FrameHelper.createFrame(title).getFrame();
-        frame.setJMenuBar(createStartupMenuBar(frame));
+        JMenuBar startupMenuBar = createStartupMenuBar(frame);
+        if (UiProperties.isRemoteConnectionEnabled()) {
+            JMenu remoteMenu = new JMenu("Remote");
+            JMenuItem attachRemote = new JMenuItem("Attach to Remote ECU…");
+            attachRemote.addActionListener(e -> attachToRemoteEcu());
+            remoteMenu.add(attachRemote);
+            startupMenuBar.add(remoteMenu);
+        }
+        frame.setJMenuBar(startupMenuBar);
         frame.addWindowListener(new WindowAdapter() {
             @Override
             public void windowClosing(WindowEvent ev) {
@@ -397,6 +409,10 @@ public class StartupFrame {
             helpTools.add(deviceManager);
             if (DriverInstall.isFolderExist())
                 helpTools.add(DriverInstall.createButton());
+            // reachable before an ECU connects, when users most often need remote help
+            JButton quickAssist = QuickAssist.createButton(frame);
+            quickAssist.setMargin(new Insets(2, 14, 2, 14));
+            helpTools.add(quickAssist);
         }
         noPortsMessage.setToolTipText("Check you cables. Check your drivers. Do you want to start simulator maybe?");
 
@@ -917,6 +933,11 @@ public class StartupFrame {
         buttons.add(connectButton);
         buttons.add(openTunerStudio);
         startupCard.addRow(buttons, 20);
+        if (UiProperties.isRemoteConnectionEnabled()) {
+            attachRemoteButton.setPreferredSize(buttonSize);
+            attachRemoteButton.addActionListener(e -> attachToRemoteEcu());
+            startupCard.addRow(attachRemoteButton, 8);
+        }
         startupCard.addRow(rememberPortBox, 12);
 
         startupCard.addRow(StartupCard.divider(), 24);
@@ -1107,8 +1128,18 @@ public class StartupFrame {
     }
 
     private void connect(PortResult selectedPort) {
+        connect(selectedPort, null);
+    }
+
+    private void connect(PortResult selectedPort, RemoteSupportOperatorSession operatorSession) {
         if (!asyncJobExecutor.isNotInProgress() || unsupportedEcuHost.isBlocking()) {
+            if (operatorSession != null) {
+                operatorSession.close();
+            }
             return;
+        }
+        if (operatorSession != null) {
+            uiContext.attachRemoteOperator(operatorSession);
         }
         ManualIniFilePicker.targetReplaced(selectedPort.port);
         if (selectedPort.isEcu()) {
@@ -1131,6 +1162,50 @@ public class StartupFrame {
         SwingUtilities.invokeLater(() ->
             new ConsoleUI(uiContext, selectedPort.port, selectedPort.type, alreadyConnected,
                 frame, unsupportedEcuHost, connectivityContext, softwareUpdateCoordinator));
+    }
+
+    private void attachToRemoteEcu() {
+        String backendOrigin = System.getProperty("rusefi.supportRelayUrl");
+        if (backendOrigin == null || backendOrigin.trim().isEmpty()) {
+            JOptionPane.showMessageDialog(frame,
+                "Configure -Drusefi.supportRelayUrl=https://<relay-origin> and "
+                    + "show_remote_connection=true in shared_io.properties before attaching.",
+                "Remote ECU Support", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        if (!asyncJobExecutor.isNotInProgress() || unsupportedEcuHost.isBlocking()) {
+            return;
+        }
+
+        JTextField code = new JTextField(12);
+        JPasswordField password = new JPasswordField(12);
+        JPanel fields = new JPanel(new GridLayout(0, 1, 4, 4));
+        fields.add(new JLabel("Support code"));
+        fields.add(code);
+        fields.add(new JLabel("Session password"));
+        fields.add(password);
+        if (JOptionPane.showConfirmDialog(frame, fields, "Attach to Remote ECU",
+                JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE) != JOptionPane.OK_OPTION) {
+            password.setText("");
+            return;
+        }
+        if (!asyncJobExecutor.isNotInProgress() || unsupportedEcuHost.isBlocking()) {
+            return;
+        }
+
+        char[] credential = password.getPassword();
+        try {
+            RemoteSupportOperatorSession session = new RemoteSupportOperatorSession(
+                URI.create(backendOrigin), code.getText().trim(), credential,
+                uiContext::setRemoteSupportStatus, uiContext::remoteSupportEnded);
+            connect(new PortResult("127.0.0.1:" + session.getLocalPort(), SerialPortType.Unknown), session);
+        } catch (Exception e) {
+            JOptionPane.showMessageDialog(frame, "Could not attach to remote ECU: " + e.getMessage(),
+                "Remote ECU Support", JOptionPane.ERROR_MESSAGE);
+        } finally {
+            Arrays.fill(credential, '\0');
+            password.setText("");
+        }
     }
 
     /**

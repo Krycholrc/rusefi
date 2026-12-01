@@ -105,6 +105,9 @@ public class CalibrationDialogWidget {
     private final List<UnburnedRowMark> unburnedMarks = new ArrayList<>();
     /** Tables and curves on the page shown, re-marked with the rows. */
     private final List<Runnable> unburnedViewRefreshers = new ArrayList<>();
+    /** [tag:rebin_shared_axes] Editable tables on the page shown, reloaded when another one's re-bin rewrites them. */
+    private final List<TuningTableView> tableViews = new ArrayList<>();
+    private Runnable onUndoBoundary = () -> { };
 
     /** Also reports replacements from navigation, undo, discard, and loading another tune. */
     public void setOnViewChanged(Runnable listener) {
@@ -125,6 +128,14 @@ public class CalibrationDialogWidget {
 
     public void setOnConfigChange(Consumer<ConfigurationImage> onConfigChange) {
         this.onConfigChange = onConfigChange;
+    }
+
+    /**
+     * [tag:undo_boundary] Ends the tune's current undo step. A table runs it before and after a one-shot
+     * operation (Δ, interpolate, smooth, paste), so each is its own step however fast they follow.
+     */
+    public void setOnUndoBoundary(Runnable onUndoBoundary) {
+        this.onUndoBoundary = onUndoBoundary == null ? () -> { } : onUndoBoundary;
     }
 
     public void setOnShowInPinout(PinoutLink onShowInPinout) {
@@ -259,7 +270,7 @@ public class CalibrationDialogWidget {
             return;
         }
         BinaryProtocol bp = uiContext.getBinaryProtocol();
-        if (bp == null) {
+        if (bp == null || uiContext.isOfflineMode()) {
             onResult.accept(null);
             return;
         }
@@ -288,11 +299,29 @@ public class CalibrationDialogWidget {
                 refreshUnburnedMarks();
             });
             view.setOnOrientationChange(onTableOrientationChange);
+            tableViews.add(view);
+            view.setOnSharedTablesEdit(() -> {
+                for (TuningTableView other : new ArrayList<>(tableViews)) {
+                    if (other != view) {
+                        other.reloadFromImage();
+                    }
+                }
+            });
+            view.setOnUndoBoundary(() -> onUndoBoundary.run());
             view.show3D(show3D);
             return view.getContent();
         }
 
         IniField field = valuesField.get();
+        ConfigurationImage secondaryImage =
+            uiContext.getWorkingSecondaryTunePages().get(field.getPageIndex());
+        if (secondaryImage != null) {
+            TuningTableView view = new TuningTableView(table.getTitle(), true, tableOrientationConfig);
+            displaySecondaryTable(view, iniFileModel, table, field, secondaryImage, workingImage);
+            view.setOnOrientationChange(onTableOrientationChange);
+            view.show3D(show3D);
+            return view.getContent();
+        }
         TuningTableView view = new TuningTableView(table.getTitle(), true, tableOrientationConfig);
         view.setOnOrientationChange(onTableOrientationChange);
         view.show3D(show3D);
@@ -301,32 +330,26 @@ public class CalibrationDialogWidget {
         panel.add(status, BorderLayout.NORTH);
         panel.add(view.getContent(), BorderLayout.CENTER);
         ConfigurationImage axisImage = workingImage;
-        int pageIndex = field.getPageIndex();
-        int readOffset = field.getOffset();
-        int readEnd = field.getOffset() + field.getSize();
-        for (String axisName : Arrays.asList(table.getXBinsConstant(), table.getYBinsConstant())) {
-            IniField axis = iniFileModel.findIniField(axisName).orElse(null);
-            if (axis != null && axis.getPageIndex() == pageIndex) {
-                readOffset = Math.min(readOffset, axis.getOffset());
-                readEnd = Math.max(readEnd, axis.getOffset() + axis.getSize());
+        int offset = field.getOffset();
+        int end = offset + field.getSize();
+        for (String axis : Arrays.asList(table.getXBinsConstant(), table.getYBinsConstant())) {
+            IniField bin = iniFileModel.findIniField(axis).orElse(null);
+            if (bin != null && bin.getPageIndex() == field.getPageIndex()) {
+                offset = Math.min(offset, bin.getOffset());
+                end = Math.max(end, bin.getOffset() + bin.getSize());
             }
         }
-        final int pageOffset = readOffset;
-        final int pageSize = readEnd - readOffset;
-        pageReader.read(pageIndex, pageOffset, pageSize, data -> {
-            if (data == null || data.length != pageSize) {
+        int readOffset = offset;
+        int readLength = end - offset;
+        pageReader.read(field.getPageIndex(), readOffset, readLength, data -> {
+            if (data == null || data.length != readLength) {
                 status.setText("Connect to the ECU to view this table");
                 return;
             }
-            byte[] page = new byte[pageOffset + data.length];
-            System.arraycopy(data, 0, page, pageOffset, data.length);
-            ConfigurationImage secondaryImage = new ConfigurationImage(page, pageByteOrder(axisImage, iniFileModel));
-            ConfigurationImage xAxisImage = axisImageForPage(iniFileModel, table.getXBinsConstant(),
-                pageIndex, secondaryImage, axisImage);
-            ConfigurationImage yAxisImage = axisImageForPage(iniFileModel, table.getYBinsConstant(),
-                pageIndex, secondaryImage, axisImage);
-            view.displayTable(iniFileModel, table.getTableId(),
-                secondaryImage, xAxisImage, yAxisImage);
+            byte[] page = new byte[readOffset + data.length];
+            System.arraycopy(data, 0, page, readOffset, data.length);
+            displaySecondaryTable(view, iniFileModel, table, field,
+                new ConfigurationImage(page, pageByteOrder(axisImage, iniFileModel)), axisImage);
             panel.remove(status);
             panel.revalidate();
             panel.repaint();
@@ -334,17 +357,23 @@ public class CalibrationDialogWidget {
         return panel;
     }
 
-    private static ConfigurationImage axisImageForPage(IniFileModel ini, String axisName, int valuesPage,
-                                                         ConfigurationImage valuesImage,
-                                                         ConfigurationImage mainImage) {
-        IniField axis = ini.findIniField(axisName).orElse(null);
-        if (axis == null) {
+    private void displaySecondaryTable(TuningTableView view, IniFileModel ini, TableModel table, IniField values,
+                                       ConfigurationImage tablePage, ConfigurationImage mainPage) {
+        view.displayTable(ini, table.getTableId(), tablePage,
+            tableAxisPage(ini, table.getXBinsConstant(), values.getPageIndex(), tablePage, mainPage),
+            tableAxisPage(ini, table.getYBinsConstant(), values.getPageIndex(), tablePage, mainPage));
+    }
+
+    private ConfigurationImage tableAxisPage(IniFileModel ini, String name, int tablePageId,
+                                             ConfigurationImage tablePage, ConfigurationImage mainPage) {
+        IniField field = ini.findIniField(name).orElse(null);
+        if (field == null) {
             return null;
         }
-        if (axis.getPageIndex() == 0) {
-            return mainImage;
+        if (field.getPageIndex() == 0) {
+            return mainPage;
         }
-        return axis.getPageIndex() == valuesPage ? valuesImage : null;
+        return field.getPageIndex() == tablePageId ? tablePage : uiContext.getWorkingSecondaryTunePages().get(field.getPageIndex());
     }
 
     /** Curves on extra TS pages must use those page bytes, never same-offset main settings. */
@@ -361,10 +390,20 @@ public class CalibrationDialogWidget {
                 notifyEdit.run();
                 refreshUnburnedMarks();
             });
+            widget.setOnUndoBoundary(() -> onUndoBoundary.run());
+            // Δ is remembered per curve, beside the tables' per-table options
+            widget.setPreferences(tableOrientationConfig.getChild(curve.getCurveId()));
             return widget.getContentPane();
         }
         if (xField.getPageIndex() != yField.getPageIndex()) {
             return new JLabel("Curve bins are on different ECU pages");
+        }
+
+        ConfigurationImage secondaryImage =
+            uiContext.getWorkingSecondaryTunePages().get(xField.getPageIndex());
+        if (secondaryImage != null) {
+            CurveWidget widget = new CurveWidget(curve, ini, secondaryImage, workingImage, true);
+            return widget.getContentPane();
         }
 
         int offset = Math.min(xField.getOffset(), yField.getOffset());
@@ -431,27 +470,60 @@ public class CalibrationDialogWidget {
         }
     }
 
-    // Keep help outside the INI layout, especially panels already using BorderLayout.NORTH.
+    /** Name of the left part of a header row, where page tools such as "Generate base VE..." go. */
+    static final String HEADER_TOOLS = "topicHelpTools";
+    /** Horizontal padding inside the page card (plus its 1 px border). */
+    static final int FRAME_PADDING = 10;
+    /**
+     * [tag:detach_button_corner] Room kept right of "About this page": the corner the detach button
+     * covers, less what the card padding, its border and the row's 4 px gap already leave free.
+     */
+    static final int HEADER_CORNER_RESERVE = DetachPanelLayer.CORNER_WIDTH - (FRAME_PADDING + 1) - 4;
+    /** Name of the right part of a header row, holding "About this page". */
+    static final String HEADER_LINK = "topicHelpLink";
+
     private static JPanel prepareTopicHelp(JPanel container, String reference, IniFileModel ini) {
-        JButton help = CalibrationFieldFactory.createTopicHelpButton(ini, reference);
+        return prepareTopicHelp(container, reference, ini, CalibrationFieldFactory.ABOUT_SECTION);
+    }
+
+    /**
+     * Keeps help outside the INI layout, especially panels already using BorderLayout.NORTH: a header
+     * row above the body with "About this page" (or "About this section") at its right end and room
+     * for tool buttons at its left.
+     */
+    private static JPanel prepareTopicHelp(JPanel container, String reference, IniFileModel ini, String linkText) {
+        JButton help = CalibrationFieldFactory.createTopicHelpButton(ini, reference, linkText);
         if (help == null) {
             return container;
         }
-        JPanel toolbar = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 4));
-        toolbar.add(help);
+        JPanel tools = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 4));
+        tools.setName(HEADER_TOOLS);
+        JPanel header = new JPanel(new BorderLayout());
+        header.add(tools, BorderLayout.CENTER);
+        JPanel linkCell = new JPanel(new FlowLayout(FlowLayout.RIGHT, 4, 4));
+        linkCell.setName(HEADER_LINK);
+        linkCell.add(help);
+        if (CalibrationFieldFactory.ABOUT_PAGE.equals(linkText)) {
+            // [tag:detach_button_corner] the page's top-right corner is where the detach button appears on hover
+            linkCell.setBorder(BorderFactory.createEmptyBorder(0, 0, 0, HEADER_CORNER_RESERVE));
+        }
+        header.add(linkCell, BorderLayout.EAST);
         JPanel body = new JPanel();
         body.setAlignmentX(Component.LEFT_ALIGNMENT);
         container.setLayout(new BorderLayout());
-        container.add(toolbar, BorderLayout.NORTH);
+        container.add(header, BorderLayout.NORTH);
         container.add(body, BorderLayout.CENTER);
         return body;
     }
 
-    /** Like {@link #prepareTopicHelp}, for the page itself: tool buttons join its Help row. */
+    /** Like {@link #prepareTopicHelp}, for the page itself: "About this page", and tool buttons join its header. */
     private JPanel preparePageHelp(JPanel container, String reference, IniFileModel ini) {
-        JPanel body = prepareTopicHelp(container, reference, ini);
-        pageToolbar = body == container ? null
-            : (JPanel) ((BorderLayout) container.getLayout()).getLayoutComponent(BorderLayout.NORTH);
+        JPanel body = prepareTopicHelp(container, reference, ini, CalibrationFieldFactory.ABOUT_PAGE);
+        pageToolbar = null;
+        if (body != container) {
+            JPanel header = (JPanel) ((BorderLayout) container.getLayout()).getLayoutComponent(BorderLayout.NORTH);
+            pageToolbar = (JPanel) ((BorderLayout) header.getLayout()).getLayoutComponent(BorderLayout.CENTER);
+        }
         return body;
     }
 
@@ -505,6 +577,7 @@ public class CalibrationDialogWidget {
         currentIniFileModel = null;
         unburnedMarks.clear();
         unburnedViewRefreshers.clear();
+        tableViews.clear();
         CalibrationFieldFactory.closeHelpPopup();
         clearLiveComponents();
         contentPane.removeAll();
@@ -527,6 +600,7 @@ public class CalibrationDialogWidget {
         expressionRows.clear();
         unburnedMarks.clear();
         unburnedViewRefreshers.clear();
+        tableViews.clear();
         triggerImageUpdaters.clear();
         contentPane.removeAll();
         pageToolbar = null;
@@ -584,6 +658,7 @@ public class CalibrationDialogWidget {
         expressionRows.clear();
         unburnedMarks.clear();
         unburnedViewRefreshers.clear();
+        tableViews.clear();
         triggerImageUpdaters.clear();
         contentPane.removeAll();
         pageToolbar = null;
@@ -609,7 +684,7 @@ public class CalibrationDialogWidget {
                 CurveModel curve = iniFileModel.getCurves().get(key);
                 if (curve != null) {
                     viewportPane.fillWidth = true;
-                    JPanel body = prepareTopicHelp(contentPane, curve.getTopicHelp(), iniFileModel);
+                    JPanel body = prepareTopicHelp(contentPane, curve.getTopicHelp(), iniFileModel, CalibrationFieldFactory.ABOUT_PAGE);
                     body.setLayout(new BoxLayout(body, BoxLayout.Y_AXIS));
                     body.add(createCurveView(iniFileModel, curve, notifyEdit));
                 }
@@ -770,8 +845,25 @@ public class CalibrationDialogWidget {
         return width;
     }
 
+    /**
+     * The titled group whose fields are being rendered and that has no header link yet: its first
+     * text line that is only a link becomes "Fuel guide ↗" in its title line instead of a row.
+     */
+    private GradientTitleBorder headerLinkBorder;
+    private JPanel headerLinkGroup;
+
     private void renderField(JPanel container, DialogModel.Field field, IniFileModel iniFileModel,
                               ConfigurationImage ci, int fieldLabelWidth, int fieldEditorWidth) {
+        String uiName = field.getUiName();
+        if (headerLinkBorder != null && CalibrationFieldFactory.isLinkOnly(uiName)
+            && !iniFileModel.findIniField(field.getKey()).isPresent()) {
+            String url = CalibrationFieldFactory.linkUrl(uiName);
+            headerLinkBorder.setLink(headerLinkGroup,
+                CalibrationFieldFactory.linkName(uiName, headerLinkBorder.getTitle()), url,
+                () -> CalibrationFieldFactory.openUrl(url));
+            headerLinkBorder = null;
+            return;
+        }
         Runnable onChange = () -> {
             refreshUnburnedMarks();
             refreshExpressions();
@@ -1040,11 +1132,20 @@ public class CalibrationDialogWidget {
             panelWidget.setName(uiName == null || uiName.isEmpty() ? subDialog.getKey() : uiName);
             // Empty INI titles intentionally group controls without a visible heading/frame.
             // Indicator and readout panels use this too; their keys are only internal IDs.
+            GradientTitleBorder outerLinkBorder = headerLinkBorder;
+            JPanel outerLinkGroup = headerLinkGroup;
             if (isTitled(subDialog)) {
-                GradientTitleBorder.installBorder(uiName, panelWidget);
+                headerLinkBorder = GradientTitleBorder.installBorder(uiName, panelWidget);
+                headerLinkGroup = panelWidget;
             }
-            fillPanel(body, subDialog, iniFileModel, ci,
-                Math.max(0, fieldLabelWidth - panelWidget.getInsets().left), fieldEditorWidth);
+            // an untitled panel's link line goes to the titled group around it, if any
+            try {
+                fillPanel(body, subDialog, iniFileModel, ci,
+                    Math.max(0, fieldLabelWidth - panelWidget.getInsets().left), fieldEditorWidth);
+            } finally {
+                headerLinkBorder = outerLinkBorder;
+                headerLinkGroup = outerLinkGroup;
+            }
 
             if (TriggerImageHelper.isTriggerPanel(subDialog.getKey(), uiName) || "Sub Panel".equals(uiName)) {
                 addTriggerImage(body, subDialog.getKey(), uiName);
@@ -1397,7 +1498,7 @@ public class CalibrationDialogWidget {
         DialogViewport(JPanel content) {
             setLayout(null);
             // The dialog sits on one white rounded card; its plain panels let the card show through.
-            TuningStyle.styleCard(frame, 10, 10);
+            TuningStyle.styleCard(frame, 10, FRAME_PADDING);
             frame.add(content, BorderLayout.CENTER);
             TransparentPanels.install(frame);
             add(frame);

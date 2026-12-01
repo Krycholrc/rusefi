@@ -198,6 +198,7 @@ TESTS_SRC_CPP = \
 	tests/test_config_error_refresh.cpp \
 	tests/test_check_engine_light.cpp \
 	tests/test_bench_test.cpp \
+	tests/test_qc_dynamic_outputs.cpp \
 	tests/test_lambda_monitor.cpp \
 	tests/test_flex_sensor.cpp \
 	tests/sensor/basic_sensor.cpp \
@@ -235,6 +236,7 @@ TESTS_SRC_CPP = \
 	tests/test_limp.cpp \
 	tests/test_tcu.cpp \
 	tests/test_hellen_board_id.cpp \
+	tests/test_board_id.cpp \
 	tests/sensor/test_frequency_sensor.cpp \
 	tests/sensor/test_turbocharger_speed_converter.cpp \
 	tests/sensor/test_vehicle_speed_converter.cpp \

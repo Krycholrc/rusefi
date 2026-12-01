@@ -2,6 +2,7 @@ package com.rusefi.ui.widgets.tune;
 
 import com.opensr5.ConfigurationImage;
 import com.opensr5.ConfigurationImageGetterSetter;
+import com.opensr5.ini.CurveModel;
 import com.opensr5.ini.ExpressionEvaluator;
 import com.opensr5.ini.IniFileModel;
 import com.opensr5.ini.TableModel;
@@ -13,6 +14,7 @@ import com.rusefi.config.StringFormatter;
 import com.rusefi.core.preferences.storage.Node;
 import com.rusefi.maintenance.CalibrationsInfo;
 import com.rusefi.ui.util.WrapLayout;
+import com.rusefi.ui.widgets.JoinedButtons;
 import com.rusefi.ui.widgets.SegmentedControl;
 
 import javax.swing.*;
@@ -22,6 +24,10 @@ import javax.swing.table.TableCellRenderer;
 import javax.swing.table.JTableHeader;
 import javax.swing.text.DefaultEditorKit;
 import java.awt.*;
+import java.awt.datatransfer.Clipboard;
+import java.awt.datatransfer.DataFlavor;
+import java.awt.datatransfer.StringSelection;
+import java.awt.datatransfer.UnsupportedFlavorException;
 import java.awt.event.ActionEvent;
 import java.awt.event.ComponentAdapter;
 import java.awt.event.ComponentEvent;
@@ -44,7 +50,6 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 
 public class TuningTableView {
-    private static final int TOOLBAR_GAP = 6;
     private static final double SMOOTHING_FACTOR = 0.25;
     private static final int MIN_PREVIEW_HEIGHT = 240;
     private final boolean viewMode;
@@ -60,6 +65,7 @@ public class TuningTableView {
         protected boolean processKeyBinding(KeyStroke stroke, KeyEvent event, int condition, boolean pressed) {
             if (pressed && !Character.isDigit(event.getKeyChar())
                 && event.getKeyCode() != KeyEvent.VK_PERIOD && event.getKeyCode() != KeyEvent.VK_DECIMAL
+                && event.getKeyCode() != KeyEvent.VK_COMMA
                 && event.getKeyCode() != KeyEvent.VK_BACK_SPACE) {
                 selectionInput = "";
             }
@@ -70,6 +76,23 @@ public class TuningTableView {
         protected void paintComponent(Graphics g) {
             super.paintComponent(g);
             paintLiveMarker(g);
+        }
+
+        @Override
+        public void updateUI() {
+            super.updateUI();
+            // Cells as tiles: no grid lines, the table background shows in the gaps.
+            setShowGrid(false);
+            setIntercellSpacing(new Dimension(CELL_GAP, CELL_GAP));
+        }
+
+        @Override
+        public void changeSelection(int row, int column, boolean toggle, boolean extend) {
+            super.changeSelection(row, column, toggle, extend);
+            // JTable scrolls to the cell without its gap, which leaves the first row 1 px under the top.
+            if (getAutoscrolls() && row >= 0 && column >= 0) {
+                scrollRectToVisible(getCellRect(row, column, true));
+            }
         }
 
         @Override
@@ -88,11 +111,14 @@ public class TuningTableView {
             return new Dimension(super.getPreferredScrollableViewportSize().width, getRowCount() * getRowHeight());
         }
     };
+    /** Gap between cells, where the table background shows. */
+    private static final int CELL_GAP = 2;
     /** Space around a cell's text, so values do not touch the grid lines. */
     private static final int CELL_TEXT_PADDING = 8;
     /** A column never needs more room than this to stay readable. */
     private static final int MAX_COLUMN_MIN_WIDTH = 90;
-    private static final int LIVE_DOT_RADIUS = 5;
+    /** The live dot is a ring about as tall as the digits, so it circles a centred value rather than hiding it. */
+    static final int LIVE_DOT_RADIUS = 7;
     private static final int TRAIL_DOT_RADIUS = 3;
     /** How long earlier operating points stay on the trail, fading out. */
     static final long TRAIL_MILLIS = 2000;
@@ -133,8 +159,7 @@ public class TuningTableView {
     private ConfigurationImage imageTarget;
     private ArrayIniField zBinsField;
     private ConfigurationImage axisImageTarget;
-    private ConfigurationImage displayXAxisImage;
-    private ConfigurationImage displayYAxisImage;
+    private ConfigurationImage yAxisImageTarget;
     private ArrayIniField xBinsField;
     private ArrayIniField yBinsField;
     private final JTextField xAxisEditor = new JTextField();
@@ -147,6 +172,10 @@ public class TuningTableView {
     private boolean applyingSelectionInput;
     private IniFileModel currentIni;
     private String currentTableName;
+    private Runnable onSharedTablesEdit = () -> { };
+    /** The shown axes' names, for the Rebin dialog. */
+    private String shownXName = "";
+    private String shownYName = "";
     private Node orientationNode;
     private boolean flipAxes;
     private boolean invertX;
@@ -168,6 +197,10 @@ public class TuningTableView {
     private boolean previewOn;
     /** Grid editing buttons; disabled while the 3D view replaces the grid. */
     private final java.util.List<Component> editControls = new java.util.ArrayList<>();
+    /** Δ and its + − × ÷ = buttons and keys, remembered per table beside the orientation options. */
+    private final DeltaControls delta = new DeltaControls(this::applyDeltaOperation);
+    private Runnable onUndoBoundary = () -> { };
+
 
     public TuningTableView(String title) {
         this(title, false);
@@ -189,7 +222,6 @@ public class TuningTableView {
             }
         });
         table.getTableHeader().setReorderingAllowed(false);
-        table.setSelectionBackground(Color.ORANGE); // [tag:fixed_color] selected cells, with black text, in every theme
         table.setDefaultRenderer(Object.class, new GradientRenderer());
         table.setCellSelectionEnabled(true);
         table.setSelectionMode(ListSelectionModel.MULTIPLE_INTERVAL_SELECTION);
@@ -269,15 +301,6 @@ public class TuningTableView {
         SegmentedControl viewSwitch = new SegmentedControl(tableSegment, bothSegment, surfaceSegment);
         viewSwitch.setMaximumSize(viewSwitch.getPreferredSize());
 
-        JTextField deltaField = new JTextField("0.5", 5);
-        deltaField.setToolTipText("Amount added or subtracted by the Up and Down buttons");
-        deltaField.setMaximumSize(new Dimension(100, 30));
-        JButton upButton = new JButton("Up");
-        JButton downButton = new JButton("Down");
-        JButton equalsButton = new JButton("=");
-        upButton.setToolTipText("Increase selected values by delta");
-        downButton.setToolTipText("Decrease selected values by delta");
-        equalsButton.setToolTipText("Set selected cells to a value");
         Action horizontalAction = new AbstractAction("H") {
             @Override
             public void actionPerformed(ActionEvent e) {
@@ -302,32 +325,29 @@ public class TuningTableView {
                 smoothSelection();
             }
         };
+        JButton rebinButton = new JButton("Rebin…");
+        rebinButton.setToolTipText("Move the axis breakpoints and recalculate the values, "
+            + "so the engine sees the same values at every operating point");
+        rebinButton.addActionListener(e -> showRebin());
         JButton horizontalButton = new JButton(horizontalAction);
         JButton verticalButton = new JButton(verticalAction);
         JButton interpolateButton = new JButton(interpolateAction);
         JButton smoothButton = new JButton(smoothAction);
 
-        upButton.addActionListener(e -> applyDelta(deltaField, 1));
-        downButton.addActionListener(e -> applyDelta(deltaField, -1));
-        equalsButton.addActionListener(e -> showSetDialog());
         horizontalButton.setToolTipText("Interpolate Horizontal - Key: H");
         verticalButton.setToolTipText("Interpolate Vertical - Key: V");
-        interpolateButton.setToolTipText("Interpolate selected cells - Key: /");
+        interpolateButton.setToolTipText("Interpolate selected cells - Key: I");
         smoothButton.setToolTipText("Smooth selected cells - Key: S");
 
-        JLabel deltaLabel = new JLabel("delta:");
-        editControls.add(deltaLabel);
-        editControls.add(deltaField);
-        editControls.add(upButton);
-        editControls.add(downButton);
-        editControls.add(equalsButton);
+        editControls.addAll(delta.controls());
         editControls.add(horizontalButton);
         editControls.add(verticalButton);
         editControls.add(interpolateButton);
         editControls.add(smoothButton);
+        editControls.add(rebinButton);
 
         // Wraps onto further lines in a narrow window rather than squeezing or cutting off controls.
-        JPanel topPanel = new JPanel(new WrapLayout(FlowLayout.LEFT, TOOLBAR_GAP, 4));
+        JPanel topPanel = new JPanel(new WrapLayout(FlowLayout.LEFT, JoinedButtons.ROW_GAP, 4));
         topPanel.setAlignmentX(Component.LEFT_ALIGNMENT);
         topPanel.setBorder(BorderFactory.createEmptyBorder(0, 2, 0, 2));
         topPanel.add(new JLabel(title));
@@ -335,24 +355,25 @@ public class TuningTableView {
         topPanel.add(unburnedCountLabel);
 
         if (!viewMode) {
-            // The label and its field wrap together.
-            JPanel delta = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
-            delta.add(deltaLabel);
-            delta.add(deltaField);
-            topPanel.add(delta);
-            for (Component control : editControls.subList(2, editControls.size())) {
-                topPanel.add(control);
+            // The label and its field wrap together, then the joined operators.
+            for (JComponent part : delta.toolbarParts()) {
+                topPanel.add(part);
             }
+            topPanel.add(new JoinedButtons(horizontalButton, verticalButton));
+            topPanel.add(new JoinedButtons(interpolateButton, smoothButton));
+            topPanel.add(new JoinedButtons(rebinButton));
 
-            InputMap inputMap = content.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT);
+            // Only while the grid has focus, so typing in Δ or another field never interpolates.
+            InputMap inputMap = table.getInputMap(JComponent.WHEN_FOCUSED);
             inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_H, 0), "interpolateHorizontal");
             inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_V, 0), "interpolateVertical");
-            inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_SLASH, 0), "interpolateSelection");
+            inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_I, 0), "interpolateSelection");
             inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_S, 0), "smoothSelection");
-            content.getActionMap().put("interpolateHorizontal", tableShortcut(horizontalAction));
-            content.getActionMap().put("interpolateVertical", tableShortcut(verticalAction));
-            content.getActionMap().put("interpolateSelection", tableShortcut(interpolateAction));
-            content.getActionMap().put("smoothSelection", tableShortcut(smoothAction));
+            table.getActionMap().put("interpolateHorizontal", tableShortcut(horizontalAction));
+            table.getActionMap().put("interpolateVertical", tableShortcut(verticalAction));
+            table.getActionMap().put("interpolateSelection", tableShortcut(interpolateAction));
+            table.getActionMap().put("smoothSelection", tableShortcut(smoothAction));
+            delta.bindFocusKey(table, () -> !full3D && xAxisEditingColumn < 0);
         }
 
         content.setLayout(new BoxLayout(content, BoxLayout.Y_AXIS));
@@ -523,22 +544,74 @@ public class TuningTableView {
             trailGraphics.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
             paintTrail(trailGraphics);
             trailGraphics.dispose();
-            // The marker sits on the value gradient, which looks the same in every theme, so it does too.
-            // Black-white-black rings stay visible on light and dark cells alike.
+            // The marker looks the same in every theme: black-white-black rings stay visible on the
+            // light cells of the light theme and the dark cells of the dark theme alike.
             g2.setColor(Color.BLACK); // [tag:fixed_color] live cell outline over the value gradient
             g2.drawRect(bounds.x, bounds.y, bounds.width - 1, bounds.height - 1);
             g2.drawRect(bounds.x + 2, bounds.y + 2, bounds.width - 5, bounds.height - 5);
-            g2.setColor(Color.WHITE); // [tag:fixed_color] middle ring and dot fill of the live marker
+            Color middleRing = Color.WHITE; // [tag:fixed_color] middle ring and dot core of the live marker
+            g2.setColor(middleRing);
             g2.drawRect(bounds.x + 1, bounds.y + 1, bounds.width - 3, bounds.height - 3);
             g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            // A hollow dot, with the value redrawn over it, so the number under the live point stays readable.
             Ellipse2D dot = new Ellipse2D.Double(x - LIVE_DOT_RADIUS, y - LIVE_DOT_RADIUS,
                 2 * LIVE_DOT_RADIUS, 2 * LIVE_DOT_RADIUS);
-            g2.fill(dot);
-            g2.setStroke(new BasicStroke(2f));
+            g2.setStroke(new BasicStroke(4f));
             g2.setColor(Color.BLACK); // [tag:fixed_color] live point dot outline over the value gradient
             g2.draw(dot);
+            g2.setStroke(new BasicStroke(2f));
+            g2.setColor(middleRing);
+            g2.draw(dot);
+            paintCellTextWithHalo(g2, cell.x, cell.y);
         } finally {
             g2.dispose();
+        }
+    }
+
+    /**
+     * Draws the cell's value again, where its renderer put it, with a one-pixel halo in the opposite
+     * text colour, so the live dot and trail under it do not hide the number.
+     */
+    private void paintCellTextWithHalo(Graphics2D g2, int row, int column) {
+        Component rendered = table.prepareRenderer(table.getCellRenderer(row, column), row, column);
+        if (!(rendered instanceof JLabel)) {
+            return;
+        }
+        JLabel label = (JLabel) rendered;
+        String text = label.getText();
+        if (text == null || text.isEmpty()) {
+            return;
+        }
+        Rectangle cell = table.getCellRect(row, column, false);
+        Insets insets = label.getInsets();
+        Rectangle view = new Rectangle(cell.x + insets.left, cell.y + insets.top,
+            cell.width - insets.left - insets.right, cell.height - insets.top - insets.bottom);
+        FontMetrics metrics = label.getFontMetrics(label.getFont());
+        Rectangle textBounds = new Rectangle();
+        String shown = SwingUtilities.layoutCompoundLabel(label, metrics, text, null,
+            label.getVerticalAlignment(), label.getHorizontalAlignment(),
+            label.getVerticalTextPosition(), label.getHorizontalTextPosition(),
+            view, new Rectangle(), textBounds, 0);
+        Graphics2D textGraphics = (Graphics2D) g2.create();
+        try {
+            Object desktopHints = Toolkit.getDefaultToolkit().getDesktopProperty("awt.font.desktophints");
+            if (desktopHints instanceof java.util.Map) {
+                textGraphics.addRenderingHints((java.util.Map<?, ?>) desktopHints);
+            }
+            textGraphics.setFont(label.getFont());
+            int baseline = textBounds.y + metrics.getAscent();
+            textGraphics.setColor(CalibrationColorPalette.foreground(label.getForeground()));
+            for (int dx = -1; dx <= 1; dx++) {
+                for (int dy = -1; dy <= 1; dy++) {
+                    if (dx != 0 || dy != 0) {
+                        textGraphics.drawString(shown, textBounds.x + dx, baseline + dy);
+                    }
+                }
+            }
+            textGraphics.setColor(label.getForeground());
+            textGraphics.drawString(shown, textBounds.x, baseline);
+        } finally {
+            textGraphics.dispose();
         }
     }
 
@@ -560,6 +633,20 @@ public class TuningTableView {
         return menu;
     }
 
+    /**
+     * Shows the table again from its images, after the orientation changes or another table's
+     * re-bin rewrote it ([tag:rebin_shared_axes]). The selection is cleared.
+     */
+    public void reloadFromImage() {
+        if (currentIni == null || currentTableName == null || imageTarget == null) {
+            return;
+        }
+        // Convert the current displayed targets back to source X/Y before applying the orientation.
+        ConfigurationImage sourceX = flipAxes ? yAxisImageTarget : axisImageTarget;
+        ConfigurationImage sourceY = flipAxes ? axisImageTarget : yAxisImageTarget;
+        displayTable(currentIni, currentTableName, imageTarget, sourceX, sourceY);
+    }
+
     private void addOrientationOption(JPopupMenu menu, String label, String key, boolean selected) {
         JCheckBoxMenuItem option = new JCheckBoxMenuItem(label, selected);
         option.addActionListener(event -> {
@@ -568,7 +655,7 @@ public class TuningTableView {
                 return;
             }
             orientationNode.setBoolProperty(key, option.isSelected());
-            displayTable(currentIni, currentTableName, imageTarget, displayXAxisImage, displayYAxisImage);
+            reloadFromImage();
             onOrientationChange.run();
         });
         menu.add(option);
@@ -632,9 +719,11 @@ public class TuningTableView {
         TableCellRenderer headerRenderer = table.getTableHeader().getDefaultRenderer();
         table.getTableHeader().setDefaultRenderer((source, value, selected, focused, row, column) -> {
             Component renderer = headerRenderer.getTableCellRendererComponent(source, value, selected, focused, row, column);
-            Color background = table.getTableHeader().getBackground();
+            Color background = CalibrationColorPalette.axisBackground();
             renderer.setBackground(isActiveValueCell() && column == activeColumn()
                 ? axisHighlight(background) : background);
+            renderer.setForeground(CalibrationColorPalette.axisForeground());
+            renderer.setFont(axisFont(table.getTableHeader().getFont()));
             UnburnedCellMark.apply(renderer, String.valueOf(value), burnedXAxisText(column), unburnedWording.get());
             return renderer;
         });
@@ -749,10 +838,19 @@ public class TuningTableView {
     }
 
     private Color axisHighlight(Color background) {
-        Color selection = table.getSelectionBackground();
-        return new Color((3 * background.getRed() + selection.getRed()) / 4,
-            (3 * background.getGreen() + selection.getGreen()) / 4,
-            (3 * background.getBlue() + selection.getBlue()) / 4);
+        return CalibrationColorPalette.mix(background, CalibrationColorPalette.selection(), 0.25);
+    }
+
+    private Font axisFontBase;
+    private Font axisFont;
+
+    /** Axis values are bold, so they read as headers rather than as table values. */
+    private Font axisFont(Font base) {
+        if (base != axisFontBase) {
+            axisFontBase = base;
+            axisFont = base == null ? null : base.deriveFont(Font.BOLD);
+        }
+        return axisFont;
     }
 
     private void installKeyboardEditing() {
@@ -813,12 +911,31 @@ public class TuningTableView {
         };
         bindKey(table, JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT, "ESCAPE", "cancelValue", cancel);
         bindKey(field, JComponent.WHEN_FOCUSED, "ESCAPE", "cancelValue", cancel);
+        // Replaces JTable's own copy, which also copied the axis column and pasted nothing.
+        Action copyCells = new AbstractAction() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                copySelectedCells();
+            }
+        };
+        Action pasteCells = new AbstractAction() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                pasteIntoSelection();
+            }
+        };
+        for (String modifier : new String[]{"ctrl", "meta"}) {
+            bindKey(table, JComponent.WHEN_FOCUSED, modifier + " C", "copyCells", copyCells);
+            bindKey(table, JComponent.WHEN_FOCUSED, modifier + " V", "pasteCells", pasteCells);
+        }
+        bindKey(table, JComponent.WHEN_FOCUSED, "ctrl INSERT", "copyCells", copyCells);
+        bindKey(table, JComponent.WHEN_FOCUSED, "shift INSERT", "pasteCells", pasteCells);
         for (char digit = '0'; digit <= '9'; digit++) {
             bindNumericEntry(digit);
         }
         bindNumericEntry('.');
-        bindValueAdjustment('+', 1);
-        bindValueAdjustment('-', -1);
+        bindNumericEntry(',');
+        delta.bindOperatorKeys(table, () -> !viewMode && xAxisEditingColumn < 0, this::applyDeltaOperation);
         for (boolean backwards : new boolean[]{false, true}) {
             String key = backwards ? "BACK_SPACE" : "DELETE";
             bindKey(table, JComponent.WHEN_FOCUSED, key, key, new AbstractAction() {
@@ -917,14 +1034,15 @@ public class TuningTableView {
                 }
                 if (table.isEditing()) {
                     ((JTextField) table.getEditorComponent()).replaceSelection(Character.toString(character));
-                } else if (character == '.' && selectionInput.isEmpty()) {
+                } else if (DecimalInput.isSeparator(character) && selectionInput.isEmpty()) {
                     adjustSelectedValuesByPrecision(1);
                 } else if (table.getSelectedRowCount() * table.getSelectedColumnCount() > 1) {
-                    if (character == '.' && (selectionInput.contains(".")
+                    if (DecimalInput.isSeparator(character) && (selectionInput.contains(".")
                         || ((TuningTableModel) table.getModel()).precision == 0)) {
                         return;
                     }
-                    applySelectionInput(selectionInput + character);
+                    // the typed digits are kept with "." whichever separator was typed
+                    applySelectionInput(selectionInput + (DecimalInput.isSeparator(character) ? '.' : character));
                 } else if (startCellEdit(false)) {
                     ((JTextField) table.getEditorComponent()).setText(Character.toString(character));
                 }
@@ -932,25 +1050,44 @@ public class TuningTableView {
         });
     }
 
-    private void bindValueAdjustment(char character, double delta) {
-        Action action = new AbstractAction() {
-            @Override
-            public void actionPerformed(ActionEvent e) {
-                if (viewMode || xAxisEditingColumn >= 0) {
-                    return;
-                }
-                if (table.isEditing()) {
-                    ((JTextField) table.getEditorComponent()).replaceSelection(Character.toString(character));
-                } else {
-                    selectionInput = "";
-                    adjustSelectedValues(delta);
+    DeltaControls getDeltaControlsForTests() {
+        return delta;
+    }
+
+    JTextField getDeltaFieldForTests() {
+        return delta.field;
+    }
+
+    /**
+     * Applies Δ to every selected value cell, skipping the axis column: one edit with one
+     * {@code onEdit}. Nothing changes when Δ is not a number, or for ÷ 0.
+     */
+    void applyDeltaOperation(DeltaOperation operation) {
+        if (viewMode || full3D || !(table.getModel() instanceof TuningTableModel)) {
+            return;
+        }
+        double delta = this.delta.value();
+        if (Double.isNaN(delta) || !finishXAxisEdit(true) || !finishCellEdit(false)) {
+            return;
+        }
+        selectionInput = "";
+        TuningTableModel model = (TuningTableModel) table.getModel();
+        int[] selectedRows = table.getSelectedRows();
+        boolean changed = false;
+        for (int selectedRow : selectedRows) {
+            int row = model.data.length - 1 - selectedRow;
+            for (int selectedColumn : getSelectedDataColumns()) {
+                int column = selectedColumn - 1;
+                Double old = model.data[row][column];
+                double value = operation.apply(old == null ? Double.NaN : old, delta);
+                if (old != null && Double.isFinite(old) && Double.isFinite(value) && Double.compare(old, value) != 0) {
+                    model.data[row][column] = value;
+                    changed = true;
                 }
             }
-        };
-        // Character bindings cover the main keyboard and numpad without handling a key twice.
-        for (String modifier : new String[]{"", "shift "}) {
-            bindKey(table, JComponent.WHEN_FOCUSED, modifier + "typed " + character,
-                "adjustValue" + character, action);
+        }
+        if (changed) {
+            commitDiscreteEdit(model, selectedRows, table.getSelectedColumns());
         }
     }
 
@@ -960,7 +1097,7 @@ public class TuningTableView {
         }
         double value;
         try {
-            value = text.isEmpty() ? 0 : Double.parseDouble(text);
+            value = text.isEmpty() ? 0 : DecimalInput.parse(text);
         } catch (NumberFormatException e) {
             return;
         }
@@ -1033,7 +1170,7 @@ public class TuningTableView {
 
     private boolean validateNumericEditor(JTextField field) {
         try {
-            if (Double.isFinite(Double.parseDouble(field.getText().trim()))) {
+            if (Double.isFinite(DecimalInput.parse(field.getText()))) {
                 return true;
             }
         } catch (NumberFormatException ignored) {
@@ -1329,33 +1466,6 @@ public class TuningTableView {
         }
     }
 
-    protected int showConfirmDialog(JPanel panel) {
-        return JOptionPane.showConfirmDialog(table, panel, "Set Value", JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE);
-    }
-
-    private void showSetDialog() {
-        int[] selectedRows = table.getSelectedRows();
-        int[] selectedCols = table.getSelectedColumns();
-
-        if (selectedRows.length == 0 || selectedCols.length == 0) {
-            return;
-        }
-
-        JTextField valueField = new JTextField("70", 10);
-        JPanel panel = new JPanel(new GridLayout(0, 1));
-        panel.add(new JLabel("Value:"));
-        panel.add(valueField);
-
-        int result = showConfirmDialog(panel);
-        if (result == JOptionPane.OK_OPTION) {
-            try {
-                double value = Double.parseDouble(valueField.getText());
-                setValue(value, selectedRows, selectedCols);
-            } catch (NumberFormatException ignored) {
-            }
-        }
-    }
-
     protected void setValue(double value, int[] selectedRows, int[] selectedCols) {
         TuningTableModel model = (TuningTableModel) table.getModel();
 
@@ -1369,6 +1479,160 @@ public class TuningTableView {
             }
         }
         commitEdit(model, selectedRows, selectedCols);
+    }
+
+    /** The clipboard Ctrl+C and Ctrl+V use; tests swap in a private one. */
+    Supplier<Clipboard> clipboard = () -> Toolkit.getDefaultToolkit().getSystemClipboard();
+
+    /**
+     * Ctrl+C: the selected value cells as tab-separated rows, top row first, as displayed;
+     * spreadsheets and other tables paste it as a block. The axis column is left out.
+     */
+    void copySelectedCells() {
+        String text = selectedCellsText();
+        if (text == null) {
+            return;
+        }
+        try {
+            clipboard.get().setContents(new StringSelection(text), null);
+        } catch (HeadlessException | IllegalStateException ignored) {
+            // no clipboard, or another application holds it
+        }
+    }
+
+    String selectedCellsText() {
+        if (!(table.getModel() instanceof TuningTableModel) || !finishCellEdit(false)) {
+            return null;
+        }
+        int[] rows = table.getSelectedRows();
+        int[] columns = getSelectedDataColumns();
+        if (rows.length == 0 || columns.length == 0) {
+            return null;
+        }
+        StringBuilder text = new StringBuilder();
+        for (int row : rows) {
+            for (int i = 0; i < columns.length; i++) {
+                if (i > 0) {
+                    text.append('\t');
+                }
+                text.append(table.getModel().getValueAt(row, columns[i]));
+            }
+            text.append('\n');
+        }
+        return text.toString();
+    }
+
+    /** Ctrl+V: pastes the clipboard's text block with its top-left value in the selected cell. */
+    void pasteIntoSelection() {
+        if (viewMode) {
+            return;
+        }
+        String text;
+        try {
+            Clipboard source = clipboard.get();
+            if (!source.isDataFlavorAvailable(DataFlavor.stringFlavor)) {
+                return;
+            }
+            text = (String) source.getData(DataFlavor.stringFlavor);
+        } catch (HeadlessException | IllegalStateException | UnsupportedFlavorException | java.io.IOException e) {
+            return;
+        }
+        pasteCells(text);
+    }
+
+    /**
+     * Writes a block of values (rows on lines, cells separated by tabs, or by spaces when a line
+     * has no tab) starting at the top-left selected value cell; what falls outside the table is
+     * dropped and empty cells keep their value. A single value fills the whole selection.
+     * Nothing changes when any cell is not a number.
+     *
+     * @return whether any value changed
+     */
+    boolean pasteCells(String text) {
+        if (viewMode || text == null || !(table.getModel() instanceof TuningTableModel)
+            || !finishCellEdit(false)) {
+            return false;
+        }
+        Double[][] block = parseCellBlock(text);
+        if (block == null || block.length == 0) {
+            return false;
+        }
+        TuningTableModel model = (TuningTableModel) table.getModel();
+        int[] selectedRows = table.getSelectedRows();
+        int[] selectedColumns = getSelectedDataColumns();
+        if (selectedRows.length == 0 || table.getSelectedColumnCount() == 0) {
+            return false;
+        }
+        int firstRow = selectedRows[0];
+        // an axis-only selection pastes into the first value column beside it
+        int firstColumn = selectedColumns.length == 0 ? 1 : selectedColumns[0];
+        boolean fill = block.length == 1 && block[0].length == 1 && block[0][0] != null;
+        int rowCount = fill ? selectedRows.length : Math.min(block.length, model.getRowCount() - firstRow);
+        int columnCount = 0;
+        if (fill) {
+            columnCount = Math.max(1, selectedColumns.length);
+        } else {
+            for (Double[] line : block) {
+                columnCount = Math.max(columnCount, line.length);
+            }
+            columnCount = Math.min(columnCount, model.getColumnCount() - firstColumn);
+        }
+        int[] rows = new int[rowCount];
+        int[] columns = new int[columnCount];
+        for (int i = 0; i < rowCount; i++) {
+            rows[i] = fill ? selectedRows[i] : firstRow + i;
+        }
+        for (int i = 0; i < columnCount; i++) {
+            columns[i] = fill && selectedColumns.length > 0 ? selectedColumns[i] : firstColumn + i;
+        }
+        boolean changed = false;
+        for (int i = 0; i < rowCount; i++) {
+            int row = model.data.length - 1 - rows[i];
+            Double[] line = fill ? block[0] : block[i];
+            for (int j = 0; j < columnCount; j++) {
+                Double value = fill ? line[0] : j < line.length ? line[j] : null;
+                if (value != null && !value.equals(model.data[row][columns[j] - 1])) {
+                    model.data[row][columns[j] - 1] = value;
+                    changed = true;
+                }
+            }
+        }
+        if (changed) {
+            selectionInput = "";
+            commitDiscreteEdit(model, rows, columns);
+        }
+        return changed;
+    }
+
+    /** Rows of cell values, null where a cell is empty; null when a cell is not a finite number. */
+    static Double[][] parseCellBlock(String text) {
+        String[] lines = text.replace("\r\n", "\n").replace('\r', '\n').split("\n");
+        int count = lines.length;
+        while (count > 0 && lines[count - 1].trim().isEmpty()) {
+            count--;
+        }
+        Double[][] block = new Double[count][];
+        for (int i = 0; i < count; i++) {
+            String line = lines[i];
+            String[] cells = line.indexOf('\t') >= 0 ? line.split("\t", -1) : line.trim().split("\\s+");
+            block[i] = new Double[cells.length];
+            for (int j = 0; j < cells.length; j++) {
+                String cell = cells[j].trim();
+                if (cell.isEmpty()) {
+                    continue;
+                }
+                try {
+                    double value = DecimalInput.parse(cell);
+                    if (!Double.isFinite(value)) {
+                        return null;
+                    }
+                    block[i][j] = value;
+                } catch (NumberFormatException e) {
+                    return null;
+                }
+            }
+        }
+        return block;
     }
 
     public void setOnEdit(Runnable onEdit) {
@@ -1394,7 +1658,8 @@ public class TuningTableView {
 
     private void setAxisValue(boolean xAxis, int index, Object value) {
         ArrayIniField field = xAxis ? xBinsField : yBinsField;
-        if (viewMode || field == null || axisImageTarget == null || value == null
+        ConfigurationImage target = xAxis ? axisImageTarget : yAxisImageTarget;
+        if (viewMode || field == null || target == null || value == null
             || !(table.getModel() instanceof TuningTableModel)) {
             return;
         }
@@ -1405,7 +1670,7 @@ public class TuningTableView {
         }
         double number;
         try {
-            number = Double.parseDouble(value.toString().trim());
+            number = DecimalInput.parse(value.toString());
         } catch (NumberFormatException e) {
             return;
         }
@@ -1417,14 +1682,14 @@ public class TuningTableView {
         int column = field.getRows() == 1 ? storedIndex : 0;
         // Encode only the edited element, then display the actual stored precision.
         int offset = field.getOffset(row, column);
-        ConfigurationImage candidate = axisImageTarget.clone();
+        ConfigurationImage candidate = target.clone();
         ConfigurationImage.setScalarValue(candidate.getByteBuffer(offset, field.getType().getStorageSize()),
             field.getType(), Double.toString(number), com.rusefi.config.Field.NO_BIT_OFFSET, field.getMultiplier(), 0);
         double encoded = ConfigurationImageGetterSetter.getArrayValues(field, candidate)[row][column];
         if (!Double.isFinite(encoded) || Double.compare(bins[index], encoded) == 0) {
             return;
         }
-        System.arraycopy(candidate.getContent(), offset, axisImageTarget.getContent(), offset,
+        System.arraycopy(candidate.getContent(), offset, target.getContent(), offset,
             field.getType().getStorageSize());
         bins[index] = encoded;
         if (xAxis) {
@@ -1440,6 +1705,372 @@ public class TuningTableView {
         }
     }
 
+    /**
+     * Re-binning: new breakpoints for the shown axes, in displayed order (null keeps an axis), with
+     * every value resampled from the current table by the firmware's lookup
+     * ([tag:rebin_firmware_lookup]), so the engine sees the same values at every operating point.
+     * Values are resampled at the breakpoints as stored, after rounding. Axes and values are written
+     * together as one edit with one {@code onEdit}, or nothing is written.
+     *
+     * @return why nothing could be written, or null when the table was re-binned or left unchanged
+     */
+    String applyRebin(Double[] newX, Double[] newY) {
+        String unavailable = rebinUnavailable();
+        if (unavailable != null) {
+            return unavailable;
+        }
+        if (!finishXAxisEdit(true) || !finishCellEdit(false)) {
+            return "Finish or cancel the value being edited first";
+        }
+        TuningTableModel model = (TuningTableModel) table.getModel();
+        RebinAxis x = prepareRebinX(model, newX);
+        RebinAxis y = prepareRebinY(model, newY);
+        if (x.error != null) {
+            return x.error;
+        }
+        if (y.error != null) {
+            return y.error;
+        }
+        if (!x.changed && !y.changed) {
+            return null;
+        }
+        // Resample as stored: flip_xy swaps which shown axis is the stored X.
+        RebinAxis storedX = flipAxes ? y : x;
+        RebinAxis storedY = flipAxes ? x : y;
+        Double[][] resampled = TableRebin.resample(storedX.oldStored, storedY.oldStored,
+            toStoredData(model.data), storedX.newStored, storedY.newStored);
+        Double[][] oriented = orientData(resampled);
+        TableModel iniTable = currentIni.getTable(currentTableName);
+        Map<String, Double[][]> changedAxes = new HashMap<>();
+        if (storedX.changed) {
+            changedAxes.put(iniTable.getXBinsConstant(), new Double[][]{storedX.oldStored, storedX.newStored});
+        }
+        if (storedY.changed) {
+            changedAxes.put(iniTable.getYBinsConstant(), new Double[][]{storedY.oldStored, storedY.newStored});
+        }
+        Map<ArrayIniField, Double[][]> sharedValues = resampleSharedTables(changedAxes);
+
+        x.write();
+        y.write();
+        for (Map.Entry<ArrayIniField, Double[][]> shared : sharedValues.entrySet()) {
+            ConfigurationImageGetterSetter.setArrayValues(shared.getKey(), imageTarget, shared.getValue());
+        }
+        for (int row = 0; row < model.data.length; row++) {
+            System.arraycopy(oriented[row], 0, model.data[row], 0, model.data[row].length);
+        }
+        if (x.changed) {
+            System.arraycopy(orientAxis(x.newStored, invertX), 0, model.xBins, 0, model.xBins.length);
+            for (int column = 1; column < table.getColumnCount(); column++) {
+                table.getColumnModel().getColumn(column).setHeaderValue(model.getColumnName(column));
+            }
+            table.getTableHeader().repaint();
+        }
+        if (y.changed) {
+            System.arraycopy(orientAxis(y.newStored, invertY), 0, model.yBins, 0, model.yBins.length);
+        }
+        commitDiscreteEdit(model, table.getSelectedRows(), table.getSelectedColumns());
+        if (!sharedValues.isEmpty()) {
+            onSharedTablesEdit.run();
+        }
+        return null;
+    }
+
+    /** Runs after a re-bin rewrote other tables, so views of them on the same page reload. */
+    public void setOnSharedTablesEdit(Runnable onSharedTablesEdit) {
+        this.onSharedTablesEdit = onSharedTablesEdit;
+    }
+
+    /** Other tables and curves that use one of this table's stored axes. */
+    static final class SharedAxisUsers {
+        /** Re-binned with this table: values in the same tune page, axes that fit. */
+        final java.util.List<String> rebinned = new java.util.ArrayList<>();
+        /** Not changed, and no longer lined up after a re-bin: learned or other-page values, curves. */
+        final java.util.List<String> kept = new java.util.ArrayList<>();
+    }
+
+    /**
+     * [tag:rebin_shared_axes] Every other table using the stored axis {@code constant}: tables whose
+     * values sit in this table's image are re-binned with it, so the engine still sees the same values;
+     * the others (LTFT trims learned on another page, curves) are listed, since they stop lining up.
+     */
+    SharedAxisUsers sharedAxisUsers(String constant) {
+        SharedAxisUsers users = new SharedAxisUsers();
+        if (currentIni == null || constant == null) {
+            return users;
+        }
+        java.util.Set<String> seenValues = new java.util.HashSet<>();
+        seenValues.add(zBinsField == null ? null : zBinsField.getName());
+        for (TableModel other : currentIni.getTables().values()) {
+            if (!constant.equals(other.getXBinsConstant()) && !constant.equals(other.getYBinsConstant())) {
+                continue;
+            }
+            if (!seenValues.add(other.getZBinsConstant())) {
+                continue;
+            }
+            String title = other.getTitle() == null ? other.getTableId() : other.getTitle();
+            (sharedValuesField(other) != null ? users.rebinned : users.kept).add(title);
+        }
+        for (CurveModel curve : currentIni.getCurves().values()) {
+            if (constant.equals(curve.getxBins())) {
+                users.kept.add(curve.getTitle() == null ? curve.getCurveId() : curve.getTitle());
+            }
+        }
+        // the INI model does not keep its order: "cyl 2" before "cyl 10"
+        users.rebinned.sort(TuningTableView::compareTitles);
+        users.kept.sort(TuningTableView::compareTitles);
+        return users;
+    }
+
+    /** Compares runs of digits as numbers and the rest ignoring case. */
+    static int compareTitles(String a, String b) {
+        java.util.regex.Matcher left = TITLE_PART.matcher(a);
+        java.util.regex.Matcher right = TITLE_PART.matcher(b);
+        while (left.find() && right.find()) {
+            String l = left.group();
+            String r = right.group();
+            int result = Character.isDigit(l.charAt(0)) && Character.isDigit(r.charAt(0))
+                ? new java.math.BigInteger(l).compareTo(new java.math.BigInteger(r))
+                : l.compareToIgnoreCase(r);
+            if (result != 0) {
+                return result;
+            }
+        }
+        return Integer.compare(a.length(), b.length());
+    }
+
+    private static final java.util.regex.Pattern TITLE_PART = java.util.regex.Pattern.compile("\\d+|\\D+");
+
+    /** The values of a table sharing an axis, when they can be re-binned in this table's image; else null. */
+    private ArrayIniField sharedValuesField(TableModel other) {
+        if (zBinsField == null || imageTarget == null) {
+            return null;
+        }
+        Optional<IniField> field = currentIni.findIniField(other.getZBinsConstant());
+        if (!field.isPresent() || !(field.get() instanceof ArrayIniField)
+            || field.get() instanceof PcVariableArrayIniField
+            || field.get().getPageIndex() != zBinsField.getPageIndex()
+            || field.get().getOffset() < 0 || field.get().getOffset() + field.get().getSize() > imageTarget.getSize()) {
+            return null;
+        }
+        ArrayIniField values = (ArrayIniField) field.get();
+        Double[] xBins = sharedTableBins(other.getXBinsConstant());
+        Double[] yBins = sharedTableBins(other.getYBinsConstant());
+        if (xBins == null || yBins == null || xBins.length != values.getCols() || yBins.length != values.getRows()) {
+            return null;
+        }
+        return values;
+    }
+
+    private Double[] sharedTableBins(String constant) {
+        Optional<IniField> field = constant == null ? Optional.empty() : currentIni.findIniField(constant);
+        if (!field.isPresent() || (!(field.get() instanceof PcVariableArrayIniField)
+            && field.get().getPageIndex() != zBinsField.getPageIndex())) {
+            return null;
+        }
+        return extractAxisBins(currentIni, constant, imageTarget);
+    }
+
+    /** The re-binned values of every other table sharing a changed stored axis, by values field. */
+    private Map<ArrayIniField, Double[][]> resampleSharedTables(Map<String, Double[][]> changedAxes) {
+        Map<ArrayIniField, Double[][]> result = new java.util.LinkedHashMap<>();
+        java.util.Set<String> seenValues = new java.util.HashSet<>();
+        seenValues.add(zBinsField.getName());
+        for (TableModel other : currentIni.getTables().values()) {
+            Double[][] xChange = changedAxes.get(other.getXBinsConstant());
+            Double[][] yChange = changedAxes.get(other.getYBinsConstant());
+            if (xChange == null && yChange == null) {
+                continue;
+            }
+            ArrayIniField values = sharedValuesField(other);
+            if (values == null || !seenValues.add(values.getName())) {
+                continue;
+            }
+            Double[] oldX = xChange != null ? xChange[0] : sharedTableBins(other.getXBinsConstant());
+            Double[] newX = xChange != null ? xChange[1] : oldX;
+            Double[] oldY = yChange != null ? yChange[0] : sharedTableBins(other.getYBinsConstant());
+            Double[] newY = yChange != null ? yChange[1] : oldY;
+            result.put(values, TableRebin.resample(oldX, oldY,
+                ConfigurationImageGetterSetter.getArrayValues(values, imageTarget), newX, newY));
+        }
+        return result;
+    }
+
+    /** What {@link #applyRebin} would refuse, without writing anything; null when it would apply. */
+    String checkRebin(Double[] newX, Double[] newY) {
+        String unavailable = rebinUnavailable();
+        if (unavailable != null) {
+            return unavailable;
+        }
+        TuningTableModel model = (TuningTableModel) table.getModel();
+        String error = prepareRebinX(model, newX).error;
+        return error != null ? error : prepareRebinY(model, newY).error;
+    }
+
+    private String rebinUnavailable() {
+        if (viewMode || !(table.getModel() instanceof TuningTableModel) || imageTarget == null
+            || zBinsField == null) {
+            return "This table cannot be edited";
+        }
+        return null;
+    }
+
+    private RebinAxis prepareRebinX(TuningTableModel model, Double[] newX) {
+        return RebinAxis.prepare("X", xBinsField, axisImageTarget, model.xBins, newX, invertX, model.data[0].length);
+    }
+
+    private RebinAxis prepareRebinY(TuningTableModel model, Double[] newY) {
+        return RebinAxis.prepare("Y", yBinsField, yAxisImageTarget, model.yBins, newY, invertY, model.data.length);
+    }
+
+    /**
+     * The Rebin dialog's content. It lists each axis low to high as stored, so its breakpoint
+     * numbers match the error messages; inverted axes are turned back to shown order here.
+     */
+    RebinPanel createRebinPanel() {
+        TuningTableModel model = (TuningTableModel) table.getModel();
+        boolean xEditable = xBinsField != null && axisImageTarget != null && model.xBins != null
+            && model.xBins.length == model.data[0].length;
+        boolean yEditable = yBinsField != null && yAxisImageTarget != null && model.yBins != null
+            && model.yBins.length == model.data.length;
+        TableModel iniTable = currentIni.getTable(currentTableName);
+        String storedXConstant = iniTable == null ? null : iniTable.getXBinsConstant();
+        String storedYConstant = iniTable == null ? null : iniTable.getYBinsConstant();
+        SharedAxisUsers xShared = sharedAxisUsers(flipAxes ? storedYConstant : storedXConstant);
+        SharedAxisUsers yShared = sharedAxisUsers(flipAxes ? storedXConstant : storedYConstant);
+        return new RebinPanel(
+            new RebinPanel.Axis("X axis: " + shownXName, model.xBins == null ? null : orientAxis(model.xBins, invertX),
+                model.xPrecision, xEditable, xShared.rebinned, xShared.kept),
+            new RebinPanel.Axis("Y axis: " + shownYName, model.yBins == null ? null : orientAxis(model.yBins, invertY),
+                model.yPrecision, yEditable, yShared.rebinned, yShared.kept),
+            (x, y) -> checkRebin(shownRebinOrder(x, invertX), shownRebinOrder(y, invertY)));
+    }
+
+    private Double[] shownRebinOrder(Double[] stored, boolean inverted) {
+        return stored == null ? null : orientAxis(stored, inverted);
+    }
+
+    /** Test seam: shows the dialog and returns whether the user accepted it. */
+    protected boolean showRebinDialog(RebinPanel panel) {
+        return panel.showDialog(table, "Rebin " + title);
+    }
+
+    private void showRebin() {
+        if (rebinUnavailable() != null || !finishXAxisEdit(true) || !finishCellEdit(false)) {
+            return;
+        }
+        RebinPanel panel = createRebinPanel();
+        if (!showRebinDialog(panel)) {
+            return;
+        }
+        String error = applyRebin(shownRebinOrder(panel.storedX(), invertX), shownRebinOrder(panel.storedY(), invertY));
+        if (error != null) {
+            JOptionPane.showMessageDialog(table, error, "Rebin", JOptionPane.WARNING_MESSAGE);
+        }
+    }
+
+    /** One shown axis of a re-bin: its breakpoints as stored, before and after encoding. */
+    private static final class RebinAxis {
+        String error;
+        boolean changed;
+        /** Breakpoints in stored order; bin indexes when the table has no such axis. */
+        Double[] oldStored;
+        Double[] newStored;
+        private ArrayIniField field;
+        private ConfigurationImage target;
+        private ConfigurationImage candidate;
+
+        static RebinAxis prepare(String name, ArrayIniField field, ConfigurationImage target, Double[] shownBins,
+                                 Double[] requested, boolean inverted, int count) {
+            RebinAxis axis = new RebinAxis();
+            if (shownBins != null && shownBins.length != count) {
+                // an INI axis that does not match the table: resample by bin index, never edit it
+                shownBins = null;
+                field = null;
+            }
+            axis.oldStored = shownBins == null ? indexBins(count) : reverseIf(shownBins, inverted);
+            axis.newStored = axis.oldStored;
+            if (requested == null || java.util.Arrays.equals(requested, shownBins)) {
+                return axis;
+            }
+            if (field == null || target == null || shownBins == null) {
+                axis.error = "The " + name + " axis breakpoints are fixed and cannot be changed";
+                return axis;
+            }
+            if (requested.length != shownBins.length) {
+                axis.error = String.format(java.util.Locale.ROOT, "The %s axis needs %d breakpoints",
+                    name, shownBins.length);
+                return axis;
+            }
+            Double[] stored = reverseIf(requested, inverted);
+            double min = limit(field.getMin(), Double.NEGATIVE_INFINITY);
+            double max = limit(field.getMax(), Double.POSITIVE_INFINITY);
+            String error = TableRebin.axisError(stored, min, max);
+            if (error == null) {
+                // Rounding to the stored precision can merge neighbours: check what will be stored.
+                axis.candidate = target.clone();
+                ConfigurationImageGetterSetter.setArrayValues(field, axis.candidate, stored);
+                axis.newStored = flatten(ConfigurationImageGetterSetter.getArrayValues(field, axis.candidate));
+                error = TableRebin.axisError(axis.newStored, Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY);
+                if (error != null) {
+                    error += " once stored with the axis precision";
+                }
+            }
+            if (error != null) {
+                axis.error = name + " axis: " + error;
+                return axis;
+            }
+            axis.field = field;
+            axis.target = target;
+            axis.changed = !java.util.Arrays.equals(axis.newStored, axis.oldStored);
+            return axis;
+        }
+
+        void write() {
+            if (changed) {
+                int size = field.getSize();
+                System.arraycopy(candidate.getContent(), field.getOffset(), target.getContent(), field.getOffset(), size);
+            }
+        }
+
+        private static double limit(String text, double fallback) {
+            try {
+                return text == null ? fallback : Double.parseDouble(text.trim());
+            } catch (NumberFormatException e) {
+                // an expression limit: the dialog cannot check it
+                return fallback;
+            }
+        }
+
+        private static Double[] indexBins(int count) {
+            Double[] bins = new Double[count];
+            for (int i = 0; i < count; i++) {
+                bins[i] = (double) i;
+            }
+            return bins;
+        }
+
+        private static Double[] reverseIf(Double[] bins, boolean reverse) {
+            Double[] result = bins.clone();
+            if (reverse) {
+                for (int i = 0; i < bins.length; i++) {
+                    result[i] = bins[bins.length - 1 - i];
+                }
+            }
+            return result;
+        }
+
+        private static Double[] flatten(Double[][] values) {
+            Double[] result = new Double[values.length * values[0].length];
+            int index = 0;
+            for (Double[] row : values) {
+                for (Double value : row) {
+                    result[index++] = value;
+                }
+            }
+            return result;
+        }
+    }
+
     private boolean writeBackZBins(TuningTableModel model) {
         if (imageTarget == null || zBinsField == null) {
             return false;
@@ -1450,6 +2081,23 @@ public class TuningTableView {
             System.arraycopy(encodedValues[row], 0, model.data[row], 0, model.data[row].length);
         }
         return true;
+    }
+
+    /**
+     * [tag:undo_boundary] Ends the tune's current undo step; the Tuning tab flushes its undo grouping.
+     */
+    public void setOnUndoBoundary(Runnable onUndoBoundary) {
+        this.onUndoBoundary = onUndoBoundary == null ? () -> { } : onUndoBoundary;
+    }
+
+    /**
+     * A one-shot operation (Δ, interpolate, smooth, paste): its own undo step, however fast the
+     * next one follows. Typed digits and wheel steps stay grouped by the toolbar's idle timer.
+     */
+    private void commitDiscreteEdit(TuningTableModel model, int[] selectedRows, int[] selectedCols) {
+        onUndoBoundary.run();
+        commitEdit(model, selectedRows, selectedCols);
+        onUndoBoundary.run();
     }
 
     private void commitEdit(TuningTableModel model, int[] selectedRows, int[] selectedCols) {
@@ -1472,31 +2120,6 @@ public class TuningTableView {
         updateSurfaces(model.data, model.xBins, model.yBins);
         if (wroteImage && onEdit != null) {
             onEdit.run();
-        }
-    }
-
-    private void applyDelta(JTextField deltaField, int sign) {
-        try {
-            double delta = Double.parseDouble(deltaField.getText()) * sign;
-            TuningTableModel model = (TuningTableModel) table.getModel();
-            int[] selectedRows = table.getSelectedRows();
-            int[] selectedCols = table.getSelectedColumns();
-
-            if (selectedRows.length == 0 || selectedCols.length == 0) {
-                return;
-            }
-
-            for (int row : selectedRows) {
-                for (int col : selectedCols) {
-                    if (col == 0) {
-                        continue; // Skip axis column
-                    }
-                    int reversedRowIndex = model.data.length - 1 - row;
-                    model.data[reversedRowIndex][col - 1] += delta;
-                }
-            }
-            commitEdit(model, selectedRows, selectedCols);
-        } catch (NumberFormatException ignored) {
         }
     }
 
@@ -1532,7 +2155,7 @@ public class TuningTableView {
         }
 
         if (changed) {
-            commitEdit(model, selectedRows, table.getSelectedColumns());
+            commitDiscreteEdit(model, selectedRows, table.getSelectedColumns());
         }
     }
 
@@ -1580,7 +2203,7 @@ public class TuningTableView {
         }
 
         if (changed) {
-            commitEdit(model, selectedRows, table.getSelectedColumns());
+            commitDiscreteEdit(model, selectedRows, table.getSelectedColumns());
         }
     }
 
@@ -1624,7 +2247,7 @@ public class TuningTableView {
         }
 
         if (changed) {
-            commitEdit(model, selectedRows, table.getSelectedColumns());
+            commitDiscreteEdit(model, selectedRows, table.getSelectedColumns());
         }
     }
 
@@ -1674,7 +2297,7 @@ public class TuningTableView {
         }
 
         if (changed) {
-            commitEdit(model, selectedRows, table.getSelectedColumns());
+            commitDiscreteEdit(model, selectedRows, table.getSelectedColumns());
         }
     }
 
@@ -1709,8 +2332,8 @@ public class TuningTableView {
         displayTable(iniFile, tableName, zImage, axisImage, axisImage);
     }
 
-    public void displayTable(IniFileModel iniFile, String tableName, ConfigurationImage zImage,
-                             ConfigurationImage xAxisImage, ConfigurationImage yAxisImage) {
+    void displayTable(IniFileModel iniFile, String tableName, ConfigurationImage zImage,
+                      ConfigurationImage xAxisImage, ConfigurationImage yAxisImage) {
         finishXAxisEdit(false);
         if (table.isEditing()) {
             table.getCellEditor().cancelCellEditing();
@@ -1732,13 +2355,13 @@ public class TuningTableView {
         // Extract data from outputs buffer using the field's offset
         Double[][] storedValues = ConfigurationImageGetterSetter.getArrayValues(ltft, zImage);
 
-        // X and Y bins (RPM and load) are on page 1
         Double[] storedX = extractAxisBins(iniFile, iniTable.getXBinsConstant(), xAxisImage);
         Double[] storedY = extractAxisBins(iniFile, iniTable.getYBinsConstant(), yAxisImage);
 
         currentIni = iniFile;
         currentTableName = tableName;
         orientationNode = orientationConfig.getChild(tableName);
+        delta.load(orientationNode);
         flipAxes = orientationNode.getBoolProperty("flip_xy");
         invertX = orientationNode.getBoolProperty("invert_x");
         invertY = orientationNode.getBoolProperty("invert_y");
@@ -1752,10 +2375,9 @@ public class TuningTableView {
 
         this.imageTarget = zImage;
         this.zBinsField = ltft;
-        this.displayXAxisImage = xAxisImage;
-        this.displayYAxisImage = yAxisImage;
-        // Editing only supports a single shared axis image; split images are for display.
-        this.axisImageTarget = xAxisImage == yAxisImage ? xAxisImage : null;
+        // Axis targets follow displayed axes after flip_xy, not the source X/Y names.
+        this.axisImageTarget = flipAxes ? yAxisImage : xAxisImage;
+        this.yAxisImageTarget = flipAxes ? xAxisImage : yAxisImage;
         this.xBinsField = editableAxisField(iniFile,
             flipAxes ? iniTable.getYBinsConstant() : iniTable.getXBinsConstant());
         this.yBinsField = editableAxisField(iniFile,
@@ -1766,10 +2388,12 @@ public class TuningTableView {
         String storedYLabel = labels.apply(iniTable.getYLabel());
         String storedXName = axisName(storedXLabel, iniTable.getXBinsChannel(), iniTable.getXBinsConstant());
         String storedYName = axisName(storedYLabel, iniTable.getYBinsChannel(), iniTable.getYBinsConstant());
+        shownXName = flipAxes ? storedYName : storedXName;
+        shownYName = flipAxes ? storedXName : storedYName;
         TuningTableModel model = new TuningTableModel(dataValues, xBins, yBins, precision, !viewMode,
             edited -> commitEdit(edited, table.getSelectedRows(), table.getSelectedColumns()),
             flipAxes ? storedXName + " \\ " + storedYName : storedYName + " \\ " + storedXName);
-        if (!viewMode && axisImageTarget != null && yBinsField != null) {
+        if (!viewMode && yAxisImageTarget != null && yBinsField != null) {
             model.onYAxisEdit = (index, value) -> setAxisValue(false, index, value);
         }
         model.xPrecision = xBinsField == null ? precision : IniField.parseDigits(xBinsField.getDigits());
@@ -1810,9 +2434,10 @@ public class TuningTableView {
     int unburnedCellCount() {
         ConfigurationImage burned = burnedImage.get();
         UnburnedChanges values = UnburnedChanges.of(imageTarget, burned);
-        UnburnedChanges axes = UnburnedChanges.of(axisImageTarget, burned);
-        return values.countChangedCells(zBinsField) + axes.countChangedCells(xBinsField)
-            + axes.countChangedCells(yBinsField);
+        UnburnedChanges xAxis = UnburnedChanges.of(axisImageTarget, burned);
+        UnburnedChanges yAxis = UnburnedChanges.of(yAxisImageTarget, burned);
+        return values.countChangedCells(zBinsField) + xAxis.countChangedCells(xBinsField)
+            + yAxis.countChangedCells(yBinsField);
     }
 
     /**
@@ -1891,7 +2516,7 @@ public class TuningTableView {
                 return null;
             }
             int[] cell = storedAxisCell(yBinsField, model.yBins.length, invertY, index);
-            if (!UnburnedChanges.of(axisImageTarget, burned).isCellChanged(yBinsField, cell[0], cell[1])) {
+            if (!UnburnedChanges.of(yAxisImageTarget, burned).isCellChanged(yBinsField, cell[0], cell[1])) {
                 return null;
             }
             return model.formatNumber(UnburnedCellMark.burnedValue(yBinsField, cell[0], cell[1], burned), model.yPrecision);
@@ -2002,6 +2627,10 @@ public class TuningTableView {
         }
 
         ArrayIniField field = (ArrayIniField) binsField.get();
+        if (!(field instanceof com.opensr5.ini.field.PcVariableArrayIniField)
+                && (image == null || field.getOffset() < 0 || field.getOffset() + field.getSize() > image.getSize())) {
+            return null;
+        }
         Double[][] values = ConfigurationImageGetterSetter.getArrayValues(field, image);
 
         if (values.length == 0 || values[0].length == 0) {
@@ -2071,7 +2700,7 @@ public class TuningTableView {
             }
             double number;
             try {
-                number = Double.parseDouble(value.toString().trim());
+                number = DecimalInput.parse(value.toString());
             } catch (NumberFormatException e) {
                 return;
             }
@@ -2119,8 +2748,12 @@ public class TuningTableView {
             return formatNumber(data[reversedRowIndex][columnIndex - 1]);
         }
 
+        /** A value cell: always the INI's digits, so the decimals line up down a column. */
         private String formatNumber(Object value) {
-            return formatNumber(value, precision);
+            if (value instanceof Number) {
+                return String.format(java.util.Locale.ROOT, "%." + precision + "f", ((Number) value).doubleValue());
+            }
+            return String.valueOf(value);
         }
 
         private String formatNumber(Object value, int digits) {
@@ -2148,34 +2781,36 @@ public class TuningTableView {
         private Component renderCell(JTable table, Object value, boolean isSelected, boolean hasFocus, int row, int column) {
             Component c = super.getTableCellRendererComponent(table, value, isSelected, hasFocus, row, column);
             if (column == 0) {
-                c.setBackground(isActiveValueCell() && row == activeRow()
-                    ? axisHighlight(table.getBackground()) : table.getBackground());
-                c.setForeground(table.getForeground());
-                return c;
-            }
-            if (isSelected) {
-                c.setBackground(Color.ORANGE); // [tag:fixed_color] selected cell
-                c.setForeground(Color.BLACK); // [tag:fixed_color] text on the selected cell
+                Color background = CalibrationColorPalette.axisBackground();
+                c.setBackground(isActiveValueCell() && row == activeRow() ? axisHighlight(background) : background);
+                c.setForeground(CalibrationColorPalette.axisForeground());
+                c.setFont(axisFont(table.getFont()));
                 return c;
             }
 
-            if (value instanceof String) {
-                String strValue = (String) value;
-                if (!strValue.isEmpty()) {
-                    try {
-                        double val = Double.parseDouble(strValue);
-                        applyGradient(c, val);
-                    } catch (NumberFormatException ignored) {
-                    }
-                }
+            Color valueColor = valueColor(value);
+            Color background = valueColor != null ? valueColor : table.getBackground();
+            if (isSelected) {
+                // The value colour shows through the tint; the outline marks the block's edges.
+                background = CalibrationColorPalette.selected(background);
+                setBorder(BorderFactory.createCompoundBorder(CalibrationColorPalette.selectionEdges(table, row, column, 1), getBorder()));
             }
+            c.setBackground(background);
+            c.setForeground(valueColor != null || isSelected
+                ? CalibrationColorPalette.foreground(background) : table.getForeground());
             return c;
         }
 
-        private void applyGradient(Component c, double value) {
-            Color background = CalibrationColorPalette.background(value, minValue, maxValue);
-            c.setBackground(background);
-            c.setForeground(CalibrationColorPalette.foreground(background));
+        /** The value's place on the colour scale, or null for a cell that is not a number. */
+        private Color valueColor(Object value) {
+            if (value instanceof String && !((String) value).isEmpty()) {
+                try {
+                    return CalibrationColorPalette.background(Double.parseDouble((String) value), minValue, maxValue);
+                } catch (NumberFormatException ignored) {
+                }
+            }
+            return null;
         }
+
     }
 }

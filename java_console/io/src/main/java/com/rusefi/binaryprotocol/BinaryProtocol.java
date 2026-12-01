@@ -71,6 +71,10 @@ public class BinaryProtocol {
         return NEXT_CONNECTION_GENERATION.incrementAndGet();
     }
 
+    public long getConnectionGeneration() {
+        return connectionGeneration;
+    }
+
     private final LinkManager linkManager;
     private final long connectionGeneration = nextConnectionGeneration();
     private final IoStream stream;
@@ -226,6 +230,9 @@ public class BinaryProtocol {
         try {
             f.get(Timeouts.COMMAND_TIMEOUT_SEC, TimeUnit.SECONDS);
         } catch (ExecutionException e) {
+            if (e.getCause() instanceof OwnerMutationGate.MutationBlockedException) {
+                throw (OwnerMutationGate.MutationBlockedException) e.getCause();
+            }
             throw new IllegalStateException(e);
         } catch (TimeoutException e) {
             log.error("timeout sending [" + command + "] giving up: " + e);
@@ -303,10 +310,18 @@ public class BinaryProtocol {
             // Let's check if we can use reflection or if there is a better way.
             // For now, let's try to fix the import or use the full name if it's available.
         } catch (IniNotFoundException e) {
-            log.info("INI not found for signature: " + signature);
-            linkManager.recordMissingIniFailure(signature);
-            close();
-            return "Failed to located .ini";
+            // #10349: the usual paths (bundle, cache, download) had no match. Pull the
+            // .ini straight from the ECU's embedded filesystem image over the live link.
+            log.info("INI not found for signature: " + signature + ", pulling it from the ECU");
+            try {
+                iniFile = Objects.requireNonNull(downloadIniFromEcu(signature));
+                linkManager.clearMissingIniFailure();
+            } catch (Throwable ecuPull) {
+                log.info("Could not pull .ini from the ECU: " + ecuPull);
+                linkManager.recordMissingIniFailure(signature);
+                close();
+                return "Failed to located .ini";
+            }
         }
         if (isSinglePageController()) {
             log.info("*** COMPATIBILITY MODE: older single-page firmware");
@@ -334,6 +349,36 @@ public class BinaryProtocol {
         }
         log.info("connectAndReadConfiguration: completed successfully");
         return null;
+    }
+
+    /**
+     * #10349: pull the .ini from the ECU's embedded filesystem image over the live
+     * link, cache it under the ECU signature, and resolve it through the normal
+     * provider (which validates the signature). Runs on the connection thread.
+     */
+    @NotNull
+    private IniFileModel downloadIniFromEcu(String signature) throws IOException, IniNotFoundException {
+        final com.rusefi.ui.StatusConsumer status = iniFileProvider.getStatusConsumer();
+        status.logLine("No local .ini for " + signature + "; downloading it from the ECU over CAN...");
+        final int[] lastShownPct = {-1};
+        byte[] iniBytes = CanIniDownloader.downloadIni(this, (bytesRead, totalBytes) -> {
+            int pct = totalBytes > 0 ? (int) (bytesRead * 100L / totalBytes) : 0;
+            // throttle to whole-percent changes so the UI isn't flooded (~38 chunks of 4 KB)
+            if (pct != lastShownPct[0]) {
+                lastShownPct[0] = pct;
+                status.logLine(String.format("Downloading .ini from ECU: %d%% (%d / %d bytes)",
+                        pct, bytesRead, totalBytes));
+            }
+        });
+        status.logLine("Extracting .ini from the ECU image...");
+        java.io.File tmp = java.io.File.createTempFile("rusefi_ecu_", ".ini");
+        tmp.deleteOnExit();
+        java.nio.file.Files.write(tmp.toPath(), iniBytes);
+        log.info("Pulled " + iniBytes.length + " .ini bytes from the ECU, caching for " + signature);
+        status.logLine("Got .ini from the ECU (" + iniBytes.length + " bytes), caching for " + signature);
+        // so subsequent connects resolve it without any download or prompt
+        SignatureHelper.importIntoCache(signature, tmp);
+        return iniFileProvider.provide(signature);
     }
 
     private void startPullThread(final DataListener textListener) {
@@ -734,10 +779,6 @@ public class BinaryProtocol {
             // that's unusual - most of the protocol is LITTLE_ENDIAN
             bb.order(ByteOrder.BIG_ENDIAN);
             int crc32FromController = bb.getInt();
-            short crc16FromController = (short) crc32FromController;
-
-            log.info(String.format("rusEFI says tune CRC32 0x%x %d\n", crc32FromController, crc32FromController));
-            log.info(String.format("rusEFI says tune CRC16 0x%x %d\n", crc16FromController, crc16FromController));
             return crc32FromController;
         } else {
             return null;
@@ -768,14 +809,128 @@ public class BinaryProtocol {
      */
     public byte[] executeCommand(char opcode, byte[] packet, String msg, int timeoutMs) {
         linkManager.assertCommunicationThread();
+        try (OwnerMutationGate.Permit ignored = linkManager.enterBinaryCommandForDispatch(
+                null, opcode)) {
+            return exchangeCommand(opcode, packet, msg, timeoutMs);
+        }
+    }
+
+    private byte[] exchangeCommand(char opcode, byte[] packet, String msg, int timeoutMs) {
         byte[] response = doExecute(opcode, packet, msg, stream, timeoutMs);
         if (response != null) {
-            // any completed binary round trip proves the link is alive; without this a long
-            // operation monopolizing the communication thread (e.g. SD card file transfer)
-            // starves the output-channel poll and ConnectionWatchdog restarts a healthy link
+            // A completed round trip keeps the watchdog from restarting a healthy link
+            // during long operations that delay output polling.
             HeartBeatListeners.onDataArrived();
         }
         return response;
+    }
+
+    /**
+     * Applies one page-zero tune command using the owner link. A write is acknowledged
+     * only after the ECU confirms the expected RAM CRC. A burn uses the normal ECU reply.
+     */
+    public byte[] executeRemoteTuneCommand(char opcode, byte[] arguments, OwnerMutationGate.Lease lease,
+                                         OwnerMutationGate.OperationAuthorization authorization) {
+        linkManager.assertCommunicationThread();
+        ConfigurationImage expected = getControllerConfiguration();
+        if (authorization == null || lease == null || linkManager.getBinaryProtocol() != this
+                || expected == null || expected.getSize() > 0xffff || getIniFile() == null || isClosed()) {
+            return null;
+        }
+        boolean burn = opcode == Integration.TS_BURN_COMMAND;
+        if (burn) {
+            if (!Arrays.equals(arguments, isSinglePageController() ? new byte[0] : new byte[2])) {
+                return null;
+            }
+        } else if (opcode != Integration.TS_CHUNK_WRITE_COMMAND || !applyRemoteChunk(expected, arguments)) {
+            return null;
+        }
+
+        try (OwnerMutationGate.Permit ignored = linkManager.enterBinaryCommandForDispatch(authorization, opcode)) {
+            boolean confirmed = false;
+            try {
+                byte[] response = exchangeCommand(opcode, arguments, burn ? "remote burn" : "remote write",
+                    Timeouts.BINARY_IO_TIMEOUT);
+                int code = response != null && response.length == 1 ? extractCode(response) : -1;
+                if (code == Integration.TS_RESPONSE_CRC_FAILURE || code == Integration.TS_RESPONSE_FRAMING_ERROR
+                        || code == Integration.TS_RESPONSE_OUT_OF_RANGE || code == Integration.TS_RESPONSE_OVERRUN
+                        || code == Integration.TS_RESPONSE_UNDERRUN || code == Integration.TS_RESPONSE_UNRECOGNIZED_COMMAND) {
+                    // A protocol error is an explicit rejection. Do not retry it here.
+                    confirmed = true;
+                    return response;
+                }
+                if (code != (burn ? Integration.TS_RESPONSE_BURN_OK : Integration.TS_RESPONSE_OK)) {
+                    return null;
+                }
+                if (burn) {
+                    mainPageBurnPending = false;
+                    state.setCachedImage(expected);
+                } else {
+                    if (!matchesEcuRam(expected)) {
+                        return null;
+                    }
+                    state.setConfigurationImage(expected);
+                    mainPageBurnPending = true;
+                }
+                confirmed = true;
+                return response;
+            } finally {
+                if (!confirmed) {
+                    lease.freezeAfterAmbiguousOutcome();
+                }
+            }
+        }
+    }
+
+    public boolean matchesEcuRam(ConfigurationImage expected) {
+        if (expected.getSize() > 0xffff) {
+            return false;
+        }
+        Integer crc = getValidatedCrcFromController(expected.getSize());
+        return crc != null && crc == IoHelper.getCrc32(expected.getContent());
+    }
+
+    public void adoptReviewedTune(ConfigurationImage verified) {
+        linkManager.assertCommunicationThread();
+        state.setConfigurationImage(verified);
+        // The owner reviewed RAM. Flash may still contain the previous tune.
+        mainPageBurnPending = true;
+    }
+
+    private boolean applyRemoteChunk(ConfigurationImage expected, byte[] arguments) {
+        boolean singlePage = isSinglePageController();
+        int headerSize = singlePage ? 4 : 6;
+        if (arguments.length <= headerSize) {
+            return false;
+        }
+        ByteBuffer header = ByteBuffer.wrap(arguments).order(getWireByteOrder());
+        if (!singlePage && header.getShort() != 0) {
+            return false;
+        }
+        int offset = Short.toUnsignedInt(header.getShort());
+        int count = Short.toUnsignedInt(header.getShort());
+        if (count != arguments.length - headerSize || count > getBlockingFactor()
+                || offset > expected.getSize() - count) {
+            return false;
+        }
+        System.arraycopy(arguments, headerSize, expected.getContent(), offset, count);
+        return true;
+    }
+
+    /**
+     * Conservative local read-only admission policy. Unknown and side-effecting
+     * opcodes require an explicit owner authorization while a lease is active.
+     */
+    public static boolean isReadOnlyOpcode(char opcode) {
+        return opcode == Integration.TS_HELLO_COMMAND
+            || opcode == Integration.TS_GET_FIRMWARE_VERSION
+            || opcode == Integration.TS_CRC_CHECK_COMMAND
+            || opcode == Integration.TS_CRC32_CHECK_COMMAND
+            || opcode == Integration.TS_READ_COMMAND
+            || opcode == Integration.TS_READ32_COMMAND
+            || opcode == Integration.TS_OUTPUT_COMMAND
+            || opcode == Integration.TS_GET_TEXT
+            || opcode == Integration.TS_GET_CONFIG_ERROR;
     }
 
     private static byte @Nullable [] doExecute(char opcode, byte[] packet, String msg, IoStream stream, int timeoutMs) {
@@ -845,6 +1000,9 @@ public class BinaryProtocol {
 
             byte[] response = executeCommand(Integration.TS_CHUNK_WRITE_COMMAND, packet, "writeImage");
             if (!checkResponseCode(response) || response.length != 1) {
+                if (linkManager.isRemoteSupportOperator()) {
+                    break;
+                }
                 if (response == null) {
                     log.error("writeData: null response Something is wrong, retrying...");
                 } else if (response.length == 0) {
@@ -881,6 +1039,9 @@ public class BinaryProtocol {
                 log.info("BURN OK");
                 mainPageBurnPending = false;
                 return;
+            }
+            if (linkManager.isRemoteSupportOperator()) {
+                break;
             }
             log.warn("BURN HAS FAILED?! Will retry");
         }

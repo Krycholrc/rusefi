@@ -18,6 +18,7 @@ import com.rusefi.ini.reader.IniFileReaderUtil;
 import com.rusefi.core.SensorCentral;
 import com.rusefi.ui.UIContext;
 import com.rusefi.ui.laf.GradientTitleBorder;
+import com.rusefi.ui.util.UiUtils;
 import org.junit.jupiter.api.Test;
 
 import javax.swing.*;
@@ -1272,14 +1273,17 @@ public class CalibrationDialogWidgetTest {
         CalibrationDialogWidget widget = new CalibrationDialogWidget(new UIContext());
         widget.update(dialog, iniFileModel, ConfigurationImageTestHelper.newLittleEndian(new byte[10]));
 
-        JButton helpButton = findButtonByName(widget.getContentPane(), "settingHelpButton");
-        assertNotNull(helpButton);
-        assertNotNull(helpButton.getIcon());
-        assertEquals(1, helpButton.getActionListeners().length);
-        // the row's help card replaces the icon's tooltip
-        assertNull(helpButton.getToolTipText());
-        JComponent row = SettingHelpCard.findRow(helpButton);
+        // no ? icon: the underlined name opens the help card, and so does F1 in the field
+        assertNull(findButtonByName(widget.getContentPane(), "settingHelpButton"));
+        JComponent name = findComponentByName(widget.getContentPane(), "settingHelpName");
+        assertTrue(name instanceof CalibrationFieldFactory.HelpNameLabel);
+        assertEquals(Cursor.HAND_CURSOR, name.getCursor().getType());
+        assertNull(name.getToolTipText(), "the row's help card replaces a tooltip");
+        JComponent row = SettingHelpCard.findRow(name);
         assertNotNull(row);
+        assertEquals(CalibrationFieldFactory.SETTING_HELP_ACTION,
+            row.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT).get(KeyStroke.getKeyStroke("F1")));
+        assertNotNull(row.getActionMap().get(CalibrationFieldFactory.SETTING_HELP_ACTION));
         SettingHelpCard.Help help = (SettingHelpCard.Help) row.getClientProperty(SettingHelpCard.KEY);
         assertEquals("Helped field", help.name);
         assertEquals("First line", help.summary());
@@ -1333,7 +1337,7 @@ public class CalibrationDialogWidgetTest {
             JTextArea description = (JTextArea) findComponentByName(helpedRow, "settingDescription");
             assertNotNull(description);
             assertEquals("Turns the fan on above this. " + SettingHelpCard.MORE_HINT, description.getText(),
-                "the rest of the help is behind the ? icon");
+                "the rest of the help is behind the name");
             JComponent line = (JComponent) helpedRow.getComponent(0);
             assertTrue(description.getPreferredSize().width <= line.getPreferredSize().width,
                 "a description never makes its row wider");
@@ -1356,7 +1360,7 @@ public class CalibrationDialogWidgetTest {
     }
 
     @Test
-    public void testSettingHelpColumnIsReservedForUnhelpedFields() {
+    public void testSettingNamesLineUpWithAndWithoutHelp() {
         IniFileModel iniFileModel = mock(IniFileModel.class);
         when(iniFileModel.getCurves()).thenReturn(Collections.emptyMap());
         when(iniFileModel.getTooltips()).thenReturn(Collections.singletonMap("helped", "Help text"));
@@ -1376,13 +1380,22 @@ public class CalibrationDialogWidgetTest {
 
         JPanel helpedRow = (JPanel) widget.getContentPane().getComponent(0);
         JPanel unhelpedRow = (JPanel) widget.getContentPane().getComponent(1);
-        JComponent helpedSlot = findComponentByName(helpedRow, "settingHelpSlot");
-        JComponent unhelpedSlot = findComponentByName(unhelpedRow, "settingHelpSlot");
-        assertNotNull(helpedSlot);
-        assertNotNull(unhelpedSlot);
-        assertEquals(helpedSlot.getPreferredSize(), unhelpedSlot.getPreferredSize());
-        assertNotNull(findButtonByName(helpedSlot, "settingHelpButton"));
-        assertNull(findButtonByName(unhelpedSlot, "settingHelpButton"));
+        // names line up whether or not a setting has help: no icon column, only the underline differs
+        assertNull(findComponentByName(helpedRow, "settingHelpSlot"));
+        JComponent helpedName = findComponentByName(helpedRow, "settingHelpName");
+        assertNotNull(helpedName);
+        assertNull(findComponentByName(unhelpedRow, "settingHelpName"));
+        JLabel unhelpedName = null;
+        for (Component c : unhelpedRow.getComponents()) {
+            if (c instanceof JLabel) {
+                unhelpedName = (JLabel) c;
+                break;
+            }
+        }
+        assertNotNull(unhelpedName);
+        assertEquals(java.util.Arrays.asList(helpedRow.getComponents()).indexOf(helpedName),
+            java.util.Arrays.asList(unhelpedRow.getComponents()).indexOf(unhelpedName));
+        assertEquals(helpedName.getPreferredSize(), unhelpedName.getPreferredSize());
     }
 
     @Test
@@ -1514,18 +1527,14 @@ public class CalibrationDialogWidgetTest {
         JPanel content = widget.getContentPane();
         assertEquals(3, content.getComponentCount());
 
+        // '!' and '#' lines are warning and info callouts; the marker is not displayed
         JLabel redLabel = getLabelFromRow((JPanel) content.getComponent(0));
-        // the '!' style marker is consumed by the styling, not displayed
         assertEquals("Red Label", redLabel.getText());
-        assertEquals(Color.RED, redLabel.getBackground());
-        assertEquals(Color.WHITE, redLabel.getForeground());
-        assertTrue(redLabel.isOpaque());
+        assertTrue(((CalibrationFieldFactory.CalloutIcon) redLabel.getIcon()).isWarning());
 
         JLabel blueLabel = getLabelFromRow((JPanel) content.getComponent(1));
         assertEquals("Blue Label", blueLabel.getText());
-        assertEquals(Color.BLUE, blueLabel.getBackground());
-        assertEquals(Color.WHITE, blueLabel.getForeground());
-        assertTrue(blueLabel.isOpaque());
+        assertFalse(((CalibrationFieldFactory.CalloutIcon) blueLabel.getIcon()).isWarning());
 
         JLabel normalLabel = getLabelFromRow((JPanel) content.getComponent(2));
         assertEquals("Normal Label", normalLabel.getText());
@@ -1540,6 +1549,9 @@ public class CalibrationDialogWidgetTest {
     private JLabel getLabelFromRow(JPanel row) {
         for (Component c : row.getComponents()) {
             if (c instanceof JLabel) return (JLabel) c;
+            if (c instanceof JPanel && CalibrationFieldFactory.CALLOUT_NAME.equals(c.getName())) {
+                return getLabelFromRow((JPanel) c);
+            }
         }
         return null;
     }
@@ -1587,9 +1599,44 @@ public class CalibrationDialogWidgetTest {
         JPanel content = widget.getContentPane();
         assertEquals(1, content.getComponentCount());
 
+        // outside a titled group a bare link is named "Guide", its URL in the tooltip
         JLabel linkLabel = getLabelFromRow((JPanel) content.getComponent(0));
-        assertEquals("https://rusefi.com/s/vvt", linkLabel.getText());
+        assertEquals("Guide ↗", linkLabel.getText());
+        assertEquals("https://rusefi.com/s/vvt", linkLabel.getToolTipText());
         assertEquals(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR), linkLabel.getCursor());
-        assertEquals(1, linkLabel.getMouseListeners().length);
+        assertTrue(linkLabel.getMouseListeners().length >= 1, "opens the link on click");
+        assertNull(linkLabel.getIcon(), "a '!' line that is only a link is not a warning");
+        assertNotEquals(Color.RED, linkLabel.getBackground());
+    }
+
+    /** A titled group's link-only text line becomes "<Group> guide ↗" in its title line. */
+    @Test
+    public void linkLineMovesIntoTheGroupHeader() {
+        IniFileModel iniFileModel = mock(IniFileModel.class);
+        when(iniFileModel.getCurves()).thenReturn(Collections.emptyMap());
+        Map<String, DialogModel> dialogs = new HashMap<>();
+        when(iniFileModel.getDialogs()).thenReturn(dialogs);
+        dialogs.put("fuelGroup", new DialogModel("fuelGroup", "Fuel", Arrays.asList(
+            new DialogModel.Field("link", "!https://rusefi.com/s/fuel"),
+            new DialogModel.Field("note", "Fuel strategy goes here")), Collections.emptyList()));
+        DialogModel mainDialog = new DialogModel("main", "Main", Collections.emptyList(), Collections.emptyList(),
+            Collections.singletonList(new PanelModel("fuelGroup", null, null, null)), null);
+
+        CalibrationDialogWidget widget = new CalibrationDialogWidget(new UIContext());
+        widget.update(mainDialog, iniFileModel, null);
+
+        JPanel group = (JPanel) UiUtils.getAllComponents(widget.getContentPane()).stream()
+            .filter(c -> "Fuel".equals(c.getName())).findFirst().orElse(null);
+        assertNotNull(group);
+        GradientTitleBorder border = (GradientTitleBorder) group.getBorder();
+        assertEquals("Fuel guide ↗", border.getLinkText());
+        for (Component c : UiUtils.getAllComponents(group)) {
+            if (c instanceof JLabel) {
+                assertFalse(((JLabel) c).getText().contains("rusefi.com"), "no row for the link line");
+            }
+        }
+        group.setSize(400, 120);
+        assertTrue(border.isOverLink(new Point(400 - 20, 14)), "the link sits at the right of the title");
+        assertFalse(border.isOverLink(new Point(20, 14)), "not over the title");
     }
 }

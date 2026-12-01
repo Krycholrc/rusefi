@@ -1,5 +1,19 @@
 apply from: '../../android/dependencies.gradle'
 apply from: dependenciesPath
+apply plugin: 'jacoco'
+
+// gradlew :ecu_io:test, coverage report goes to build/reports/jacoco/test/html/index.html
+tasks.named('test') {
+    finalizedBy 'jacocoTestReport'
+}
+
+tasks.named('jacocoTestReport') {
+    dependsOn 'test'
+    reports {
+        xml.required = true
+        html.required = true
+    }
+}
 
 configurations {
     all*.exclude group: 'org.hamcrest', module: 'hamcrest-core'
@@ -39,6 +53,12 @@ dependencies {
     implementation global_libs.json
     api ts_plugin_libs.httpclient
     api ts_plugin_libs.httpcore
+    implementation 'org.java-websocket:Java-WebSocket:1.5.7'
+
+    // Pure-Java extraction of the ECU-served .ini filesystem image (#10349):
+    // 7z/LZMA2 for the inner rusefi.ini.7z. FAT12 is parsed by our Fat12Reader.
+    implementation group: 'org.apache.commons', name: 'commons-compress', version: '1.26.2'
+    implementation group: 'org.tukaani', name: 'xz', version: '1.9'
 
     testFixturesApi global_libs.mockito
     testFixturesApi testFixtures(project(':inifile'))
