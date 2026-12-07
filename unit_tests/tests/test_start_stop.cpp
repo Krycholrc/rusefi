@@ -8,6 +8,7 @@
 #include "pch.h"
 #include "rusefi_lua.h"
 #include "start_stop.h"
+#include "bench_test.h"
 
 // [tag:max_cylinder_count_engine_guard] the start button tests used to run on PROTEUS_BMW_M73 only for
 // its start/stop pins, but that preset is compiled out when a board's prepend.txt shrinks
@@ -28,9 +29,78 @@ protected:
 
 	void TearDown() override {
 		// EngineTestHelper resets injector/coil outputs, but not the starter's logical state.
+		setOutputOnTheBenchTestForUnitTest(nullptr);
 		enginePins.starterControl.setValue(false);
 	}
 };
+
+TEST_F(StartStopTest, stopCrankingReleasesStarterOnly) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	engineConfiguration->engineShutDownPeriod = 3;
+	ASSERT_FALSE(isStarterEngaged());
+	// Nothing to release yet.
+	EXPECT_FALSE(doStopCranking());
+
+	doStartCranking();
+	ASSERT_TRUE(isStarterEngaged());
+	auto startTimestamp = engine->startStopState.startStopStateLastPush.get();
+	eth.moveTimeForwardSec(1);
+	doScheduleStopEngine(StopRequestedReason::Lua);
+	ASSERT_TRUE(getLimpManager()->shutdownController.isEngineStop(getTimeNowNt()));
+
+	EXPECT_TRUE(doStopCranking());
+	EXPECT_FALSE(isStarterEngaged());
+	EXPECT_FALSE(enginePins.starterControl.getLogicValue());
+	// Repeated release is safe and reports that nothing was engaged.
+	EXPECT_FALSE(doStopCranking());
+	EXPECT_FALSE(isStarterEngaged());
+
+	// Release touches neither the start timestamp nor the engine-stop window.
+	EXPECT_EQ(startTimestamp, engine->startStopState.startStopStateLastPush.get());
+	EXPECT_TRUE(getLimpManager()->shutdownController.isEngineStop(getTimeNowNt()));
+}
+
+TEST_F(StartStopTest, benchTestKeepsStarterAndReportsNoRelease) {
+	// The starter relay bench test owns the pin: non-forced writes are dropped, so the
+	// cranking timeout cannot release the starter while the bench pulse is active.
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	engineConfiguration->startCrankingDuration = 3;
+	eth.moveTimeForwardSec(10);
+	setOutputOnTheBenchTestForUnitTest(&enginePins.starterControl);
+	enginePins.starterControl.setValue("bench", true, /*isForce*/ true);
+	ASSERT_TRUE(isStarterEngaged());
+
+	slowStartStopButtonCallback();
+	EXPECT_TRUE(isStarterEngaged());
+	// Nothing was released, so no release is reported: this keeps "Cranking timeout"
+	// from printing on every slow callback for the whole bench pulse.
+	EXPECT_FALSE(doStopCranking());
+	EXPECT_TRUE(isStarterEngaged());
+
+	// The bench test's own forced write still turns the starter off.
+	enginePins.starterControl.setValue("bench", false, /*isForce*/ true);
+	setOutputOnTheBenchTestForUnitTest(nullptr);
+	EXPECT_FALSE(isStarterEngaged());
+	EXPECT_FALSE(doStopCranking());
+}
+
+TEST_F(StartStopTest, runningEngineReleasesStarterBeforeTimeout) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	engineConfiguration->startCrankingDuration = 10;
+	doStartCranking();
+	ASSERT_TRUE(isStarterEngaged());
+
+	// Still cranking and well inside the timeout: starter stays engaged.
+	eth.moveTimeForwardSec(1);
+	ASSERT_FALSE(engine->rpmCalculator.isRunning());
+	slowStartStopButtonCallback();
+	EXPECT_TRUE(isStarterEngaged());
+
+	engine->rpmCalculator.setRpmValue(1000);
+	ASSERT_TRUE(engine->rpmCalculator.isRunning());
+	slowStartStopButtonCallback();
+	EXPECT_FALSE(isStarterEngaged());
+}
 
 TEST_F(StartStopTest, luaStartAfterStopRequest) {
 	EngineTestHelper eth(engine_type_e::TEST_ENGINE);

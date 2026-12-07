@@ -11,6 +11,7 @@ import com.rusefi.core.SensorCentral;
 import com.rusefi.core.SensorSubscription;
 import com.rusefi.maintenance.OfflineEditMigration;
 import com.rusefi.io.ConnectionStatusLogic;
+import com.rusefi.io.ConnectionStatusValue;
 import com.rusefi.core.preferences.storage.Node;
 import com.rusefi.ui.widgets.TextGaugeStrip;
 import com.rusefi.ui.widgets.SegmentedControl;
@@ -84,6 +85,7 @@ public class TuningPane {
     };
     /** [tag:offline_tune] The .ini the offline tune was loaded with — used to migrate edits if a different-signature ECU connects. */
     private IniFileModel offlineIni;
+    private BinaryProtocol remoteWorkingProtocol;
     private volatile boolean firmwareUpdateInProgress;
     /** Fired by the "Show on connector" button beside a pin-enum field. Wired from ConsoleUI after construction. */
     private PinoutLink navigateToPinout;
@@ -191,7 +193,7 @@ public class TuningPane {
         // [tag:undo_boundary] one-shot table operations end the current undo step before and after
         workspace.setOnUndoBoundary(toolbar::flushBeforeNavigate);
         workspace.setOnConfigChange(image -> {
-            if (!uiContext.getLinkManager().canEditRemoteTune()) {
+            if (!uiContext.getLinkManager().canEditRemoteTune() || toolbar.isReviewInProgress()) {
                 SwingUtilities.invokeLater(() -> {
                     if (!destroyed) {
                         right.update(currentKey.get(), uiContext.iniFileState.getIniFileModel(), sessionImage.get());
@@ -308,6 +310,18 @@ public class TuningPane {
                     if (bp == null || bp.getControllerConfiguration() == null) {
                         return;
                     }
+                    boolean remoteReconnected = uiContext.isRemoteOperator() && remoteWorkingProtocol != null
+                        && remoteWorkingProtocol != bp;
+                    if (uiContext.isRemoteOperator()) {
+                        if (ConnectionStatusLogic.INSTANCE.getValue() != ConnectionStatusValue.CONNECTED
+                                || bp.isClosed() || bp == remoteWorkingProtocol) {
+                            return;
+                        }
+                        if (remoteReconnected) {
+                            toolbar.capturePendingRemoteTune(remoteWorkingProtocol.getIniFileNullable());
+                        }
+                        remoteWorkingProtocol = bp;
+                    }
                     // [tag:offline_tune] If we were editing offline and have pending changes, ask the
                     // user what to do before the freshly-read ECU image overwrites their edits. If the
                     // user chose to write/migrate, the helper takes over and we keep their edits.
@@ -341,6 +355,10 @@ public class TuningPane {
                     right.update(key, uiContext.iniFileState.getIniFileModel(), sessionImage.get());
                     // Refresh config-image-driven panes (e.g. PinoutPane "Tune use") to the adopted ECU tune.
                     uiContext.fireConfigImageChanged(sessionImage.get());
+                    if (remoteReconnected && toolbar.hasPendingRemoteTune()) {
+                        uiContext.setRemoteSupportStatus(uiContext.getRemoteSupportStatus());
+                        reviewPendingRemoteTune();
+                    }
                 });
             }
         };
@@ -368,12 +386,23 @@ public class TuningPane {
         showTuningContent();
         if (baseline != null) {
             sessionImage.set(baseline.clone());
+            if (uiContext.isRemoteOperator()) {
+                remoteWorkingProtocol = uiContext.getBinaryProtocol();
+            }
             right.update((String) null, uiContext.iniFileState.getIniFileModel(), sessionImage.get());
         }
     }
 
     public void restoreDetachedPanels(Window owner) {
         workspace.restore(owner);
+    }
+
+    public boolean hasPendingRemoteTune() {
+        return toolbar.hasPendingRemoteTune();
+    }
+
+    public void reviewPendingRemoteTune() {
+        toolbar.reviewPendingRemoteTune(right, currentKey);
     }
 
     /**
@@ -400,34 +429,38 @@ public class TuningPane {
         }
         if (protocol == null || uiContext.getBinaryProtocol() != protocol || protocol.isClosed()
                 || !ConnectionStatusLogic.INSTANCE.isConnected() || uiContext.isOfflineMode()) {
-            return "The ECU connection is not ready.";
+            return "Connect to the ECU and wait for the tune to load before sharing.";
         }
         ConfigurationImage ecuImage = protocol.getControllerConfiguration();
         ConfigurationImage current = sessionImage.get();
         if (ecuImage == null || current == null || !java.util.Arrays.equals(ecuImage.getContent(), current.getContent())) {
-            return "The displayed tune does not match the connected ECU.";
+            return "The tune in this Console doesn’t match the ECU. Resolve any local edits before sharing.";
         }
         return toolbar.remoteTuningBlockReason(current);
     }
 
+    public void refreshRemoteTuneControls() {
+        toolbar.refreshRemoteTuneControls();
+    }
+
     /**
-     * Publishes a final, owner-verified remote snapshot locally. A null burned baseline means the
+     * Publishes an owner-verified remote snapshot locally. A null burned baseline means the
      * remote session did not burn, so the existing baseline remains and the UI shows pending edits.
      */
     public boolean adoptRemoteTune(BinaryProtocol protocol, ConfigurationImage workingImage,
-                                   ConfigurationImage burnedBaseline, boolean replaceLocalTune) {
+                                   ConfigurationImage burnedBaseline, boolean replaceLocalTune,
+                                   ConfigurationImage lastMirroredImage) {
         if (!SwingUtilities.isEventDispatchThread()) {
             throw new IllegalStateException("Remote tune adoption must run on the EDT.");
         }
         if (protocol == null || uiContext.getBinaryProtocol() != protocol || protocol.isClosed()
                 || !ConnectionStatusLogic.INSTANCE.isConnected() || uiContext.isOfflineMode()
-                || workingImage == null || !toolbar.isRemoteTuneAdoptionReady(replaceLocalTune)) {
+                || workingImage == null || !toolbar.isRemoteTuneAdoptionReady(replaceLocalTune, lastMirroredImage)) {
             return false;
         }
         toolbar.adoptRemoteTune(workingImage, burnedBaseline);
         left.refreshExpressions(workingImage);
         right.update(currentKey.get(), uiContext.iniFileState.getIniFileModel(), sessionImage.get());
-        workspace.rebuildViews();
         uiContext.fireConfigImageChanged(sessionImage.get());
         return true;
     }

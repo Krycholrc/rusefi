@@ -23,6 +23,14 @@ tasks.withType(Test) {
     systemProperty "java.library.path", "../../unit_tests/build"
 }
 
+// PEAK PCANBasic JNI natives (PCANBasic_JNI.dll / libpcanbasic_jni.dylib) are checked in at
+// java_console/.  Cover every JavaExec in this project: the registered sandbox tasks AND the
+// ad-hoc ':ecu_io:<MainClass>.main()' task IntelliJ IDEA generates when running a main() with
+// gradle delegation, which bypasses the registered tasks.
+tasks.withType(JavaExec).configureEach {
+    systemProperty 'java.library.path', file('..').absolutePath
+}
+
 if (System.getProperty('os.name', '').toLowerCase(Locale.ROOT).contains('windows')) {
     def sharedIoProject = project(':shared_io')
     def test7za = project(':shared_io').layout.buildDirectory
@@ -76,6 +84,26 @@ tasks.register('slcanConnectorSandbox', JavaExec) {
         if (project.hasProperty('slcanExpectedSignature')) {
             args project.property('slcanExpectedSignature')
         }
+    }
+}
+
+// Auto-detects the CAN adapter; never part of the automated test suite.
+tasks.register('canBusToTcpSandbox', JavaExec) {
+    dependsOn testClasses
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'com.rusefi.binaryprotocol.test.CanBusToTcpSandbox'
+    if (System.getProperty('CAN_DEVICE_NAME') != null) {
+        systemProperty 'CAN_DEVICE_NAME', System.getProperty('CAN_DEVICE_NAME')
+    }
+}
+
+// Reads every TS page through a TCP bridge (e.g. canBusToTcpSandbox) with per-command timing.
+tasks.register('proxyPageReadSandbox', JavaExec) {
+    dependsOn testClasses
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'com.rusefi.binaryprotocol.test.ProxyPageReadSandbox'
+    if (project.hasProperty('pageReadArgs')) {
+        args project.property('pageReadArgs').toString().split(' ')
     }
 }
 

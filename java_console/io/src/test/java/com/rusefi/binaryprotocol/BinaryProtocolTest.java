@@ -3,8 +3,10 @@ package com.rusefi.binaryprotocol;
 import com.opensr5.ini.IniFileModel;
 import com.opensr5.ini.IniFileMetaInfo;
 import com.opensr5.ini.IniFileModelMocks;
+import com.opensr5.ConfigurationImageMeta;
 import com.opensr5.ini.field.IniField;
 import com.opensr5.io.DataListener;
+import com.rusefi.Timeouts;
 import com.rusefi.config.generated.Integration;
 import com.rusefi.core.OutputChannelDemand;
 import com.rusefi.core.OutputChannelSnapshot;
@@ -15,17 +17,31 @@ import com.rusefi.io.LinkManager;
 import com.rusefi.io.OwnerMutationGate;
 import com.rusefi.io.serial.AbstractIoStream;
 import com.rusefi.io.tcp.TcpIoStream;
+import com.rusefi.core.SignatureHelper;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.io.InputStream;
+import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -37,12 +53,15 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyChar;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
 public class BinaryProtocolTest {
     private static final int LUA_PAGE = 0x0400;
@@ -52,6 +71,16 @@ public class BinaryProtocolTest {
 
     private static class TestStream extends AbstractIoStream {
         private final IncomingDataBuffer dataBuffer = new IncomingDataBuffer("test", getStreamStats());
+        private final String helloSignature;
+        private boolean helloReplied;
+
+        TestStream() {
+            this(null);
+        }
+
+        TestStream(String helloSignature) {
+            this.helloSignature = helloSignature;
+        }
 
         @Override
         public void setInputListener(DataListener listener) {
@@ -60,6 +89,19 @@ public class BinaryProtocolTest {
         @Override
         public IncomingDataBuffer getDataBuffer() {
             return dataBuffer;
+        }
+
+        @Override
+        public void write(byte[] bytes) throws java.io.IOException {
+            super.write(bytes);
+            if (helloSignature != null && !helloReplied) {
+                helloReplied = true;
+                byte[] signature = helloSignature.getBytes(StandardCharsets.US_ASCII);
+                byte[] response = new byte[signature.length + 1];
+                response[0] = Integration.TS_RESPONSE_OK;
+                System.arraycopy(signature, 0, response, 1, signature.length);
+                dataBuffer.addData(IoHelper.makeCrc32Packet(response));
+            }
         }
     }
 
@@ -105,6 +147,123 @@ public class BinaryProtocolTest {
                 'B',
                 0, 0,
         }, fullRequest);
+    }
+
+    @Test
+    public void ecuIniFallbackSuccessKeepsConnectionIdentityAndNeverRequestsPicker() throws Exception {
+        String signature = "unparseable-test-signature";
+        String port = "COM_INI_SUCCESS";
+        byte[] fsImage = readResource("test_uaefi_fs.bin");
+        List<String> events = new ArrayList<>();
+        RecordingIniProvider provider = new RecordingIniProvider(events, false);
+        IniFileProvider previousProvider = BinaryProtocol.iniFileProvider;
+        BinaryProtocol.iniFileProvider = provider;
+        LinkManager linkManager = new LinkManager().setNeedPullData(false);
+        TestStream stream = new TestStream(signature);
+        linkManager.start(port, ConnectionStatusLogic.Listener.VOID);
+        try {
+            BinaryProtocol protocol = spy(new BinaryProtocol(linkManager, stream));
+            linkManager.setBinaryProtocolForTests(protocol);
+            stubFsImageResponses(protocol, fsImage, events, false);
+            IniFileModel ini = mock(IniFileModel.class);
+            IniFileMetaInfo meta = mock(IniFileMetaInfo.class);
+            doReturn(meta).when(ini).getMetaInfo();
+            doReturn(16).when(meta).getPageSize(0);
+            doReturn("READ").when(meta).getPageReadCommand(0);
+            provider.ini = ini;
+            doReturn(true).when(protocol).readImage(
+                any(BinaryProtocol.Arguments.class), any(ConfigurationImageMeta.class));
+
+            assertNull(protocol.connectAndReadConfiguration(new BinaryProtocol.Arguments(false), null));
+
+            assertEquals(2, provider.lookups.size(), "the ECU INI is resolved through the same provider");
+            assertSame(provider.lookups.get(0).connectionCurrent, provider.lookups.get(1).connectionCurrent);
+            assertEquals(signature, provider.lookups.get(0).signature);
+            assertEquals(port, provider.lookups.get(0).port);
+            assertEquals(protocol.getConnectionGeneration(), provider.lookups.get(0).generation);
+            assertEquals(provider.lookups.get(0).signature, provider.lookups.get(1).signature);
+            assertEquals(provider.lookups.get(0).port, provider.lookups.get(1).port);
+            assertEquals(provider.lookups.get(0).generation, provider.lookups.get(1).generation);
+            assertFalse(provider.pickerRequested);
+            assertTrue(events.indexOf("ECU_IMAGE_SIZE") < events.indexOf("ECU_IMAGE_DOWNLOAD"));
+            assertTrue(events.indexOf("ECU_IMAGE_DOWNLOAD") < events.indexOf("ECU_IMAGE_VERIFY"));
+            assertTrue(events.indexOf("ECU_IMAGE_VERIFY") < events.indexOf("ECU_INI_EXTRACTION"));
+            assertTrue(events.indexOf("ECU_INI_EXTRACTION") < events.indexOf("ECU_INI_LOADING"));
+            assertEquals(1, Collections.frequency(events, "COMPLETE"),
+                "the ECU fallback must not emit an early terminal event");
+            assertEquals("COMPLETE", events.get(events.size() - 1),
+                "the terminal progress event follows extraction and provider validation");
+        } finally {
+            BinaryProtocol.iniFileProvider = previousProvider;
+            linkManager.COMMUNICATION_EXECUTOR.shutdownNow();
+            stream.close();
+        }
+    }
+
+    @Test
+    public void failedEcuIniPullRequestsPickerOnlyAfterFilesystemQueryFails() throws Exception {
+        String signature = "unparseable-test-signature";
+        String port = "COM_INI_FAILURE";
+        List<String> events = new ArrayList<>();
+        RecordingIniProvider provider = new RecordingIniProvider(events, false);
+        IniFileProvider previousProvider = BinaryProtocol.iniFileProvider;
+        BinaryProtocol.iniFileProvider = provider;
+        LinkManager linkManager = new LinkManager().setNeedPullData(false);
+        TestStream stream = new TestStream(signature);
+        linkManager.start(port, ConnectionStatusLogic.Listener.VOID);
+        try {
+            BinaryProtocol protocol = spy(new BinaryProtocol(linkManager, stream));
+            linkManager.setBinaryProtocolForTests(protocol);
+            stubFsImageResponses(protocol, new byte[0], events, true);
+
+            assertEquals("Failed to located .ini",
+                protocol.connectAndReadConfiguration(new BinaryProtocol.Arguments(false), null));
+
+            assertTrue(events.indexOf("ECU_IMAGE_SIZE_COMMAND") >= 0,
+                "the ECU filesystem query must be attempted");
+            assertTrue(events.indexOf("ECU_IMAGE_SIZE_COMMAND") < events.indexOf("COMPLETE"));
+            assertTrue(events.indexOf("COMPLETE") < events.indexOf("manual-picker"));
+            assertTrue(provider.pickerRequested);
+            assertEquals(signature, provider.pickerSignature);
+            assertEquals(port, provider.pickerPort);
+            assertEquals(protocol.getConnectionGeneration(), provider.pickerGeneration);
+            assertEquals(1, provider.lookups.size());
+        } finally {
+            BinaryProtocol.iniFileProvider = previousProvider;
+            linkManager.COMMUNICATION_EXECUTOR.shutdownNow();
+            stream.close();
+        }
+    }
+
+    @Test
+    public void staleConnectionDoesNotAttemptEcuIniPullOrRequestPicker() throws Exception {
+        String signature = "unparseable-test-signature";
+        String port = "COM_INI_STALE";
+        List<String> events = new ArrayList<>();
+        RecordingIniProvider provider = new RecordingIniProvider(events, true);
+        IniFileProvider previousProvider = BinaryProtocol.iniFileProvider;
+        BinaryProtocol.iniFileProvider = provider;
+        LinkManager linkManager = new LinkManager().setNeedPullData(false);
+        TestStream stream = new TestStream(signature);
+        provider.cancelConnection = stream::close;
+        linkManager.start(port, ConnectionStatusLogic.Listener.VOID);
+        try {
+            BinaryProtocol protocol = spy(new BinaryProtocol(linkManager, stream));
+            linkManager.setBinaryProtocolForTests(protocol);
+            stubFsImageResponses(protocol, new byte[0], events, true);
+
+            assertTrue(protocol.connectAndReadConfiguration(new BinaryProtocol.Arguments(false), null)
+                .contains("cancelled"));
+
+            assertFalse(events.contains("ECU_IMAGE_SIZE_COMMAND"));
+            assertFalse(events.contains("manual-picker"));
+            assertFalse(provider.pickerRequested);
+            assertEquals(1, provider.lookups.size());
+        } finally {
+            BinaryProtocol.iniFileProvider = previousProvider;
+            linkManager.COMMUNICATION_EXECUTOR.shutdownNow();
+            stream.close();
+        }
     }
 
     @Test
@@ -365,6 +524,319 @@ public class BinaryProtocolTest {
     }
 
     @Test
+    void remotePollingUsesFewerRoundTripsForScatteredChannels() {
+        try (LinkManager link = new LinkManager(); TestStream stream = new TestStream()) {
+            link.setRemoteSupportOperator(1, () -> false);
+            IniFileModel ini = IniFileModelMocks.empty();
+            IniFileMetaInfo meta = mock(IniFileMetaInfo.class);
+            doReturn(TARGET_BLOCKING_FACTOR).when(ini).getBlockingFactor();
+            doReturn(meta).when(ini).getMetaInfo();
+            doReturn(1800).when(meta).getOchBlockSize();
+            doReturn(Map.of("a", outputField(4), "b", outputField(300), "c", outputField(1400)))
+                .when(ini).getAllOutputChannels();
+            BinaryProtocol protocol = spy(new BinaryProtocol(link, stream));
+            protocol.setIniFileForUnitTest(ini);
+            List<byte[]> requests = new ArrayList<>();
+            doAnswer(invocation -> {
+                byte[] request = invocation.getArgument(1);
+                requests.add(request.clone());
+                return new byte[unsignedShort(request, 2) + 1];
+            }).when(protocol).executeCommand(eq(Integration.TS_OUTPUT_COMMAND), any(byte[].class), anyString());
+
+            assertTrue(protocol.requestOutputChannels(OutputChannelDemand.selective(Set.of("a", "b", "c"), 19)));
+            assertEquals(2, requests.size());
+            assertOutputRequest(requests.get(0), 0, 1024);
+            assertOutputRequest(requests.get(1), 1024, 776);
+            OutputChannelSnapshot snapshot = SensorCentral.getInstance().getCurrentSnapshot();
+            assertTrue(snapshot.isFull());
+            assertEquals(19, snapshot.getGeneration());
+
+            requests.clear();
+            assertTrue(protocol.requestOutputChannels(OutputChannelDemand.selective(Set.of("a"), 20)));
+            assertEquals(1, requests.size());
+            assertOutputRequest(requests.get(0), 4, 2);
+        }
+    }
+
+    private static IniField outputField(int offset) {
+        IniField field = mock(IniField.class);
+        doReturn(offset).when(field).getOffset();
+        doReturn(2).when(field).getSize();
+        return field;
+    }
+
+    @Test
+    void remoteTextPollingGivesTelemetryPriorityUntilTheTextViewOpens() {
+        try (LinkManager link = new LinkManager(); TestStream stream = new TestStream()) {
+            BinaryProtocol protocol = spy(new BinaryProtocol(link, stream));
+            DataListener listener = mock(DataListener.class);
+            doReturn("message").when(protocol).requestPendingTextMessages();
+            long activePeriod = TimeUnit.MILLISECONDS.toNanos(Timeouts.TEXT_PULL_PERIOD);
+            long backgroundPeriod = TimeUnit.MILLISECONDS.toNanos(Timeouts.REMOTE_BACKGROUND_TEXT_PULL_PERIOD);
+            long start = System.nanoTime();
+
+            // Local Consoles keep their normal cadence regardless of which tab is active.
+            protocol.pollPendingText(listener, start);
+            protocol.pollPendingText(listener, start + activePeriod);
+            verify(protocol, times(2)).requestPendingTextMessages();
+
+            link.setRemoteSupportOperator(1, () -> false);
+            long backgroundStart = start + activePeriod + backgroundPeriod;
+            protocol.pollPendingText(listener, backgroundStart);
+            protocol.pollPendingText(listener, backgroundStart + activePeriod - 1);
+            verify(protocol, times(3)).requestPendingTextMessages();
+
+            link.setRemoteTextViewActive(true);
+            protocol.pollPendingText(listener, backgroundStart + activePeriod);
+            verify(protocol, times(4)).requestPendingTextMessages();
+
+            link.setRemoteTextViewActive(false);
+            long last = backgroundStart + activePeriod;
+            protocol.pollPendingText(listener, last + backgroundPeriod - 1);
+            verify(protocol, times(4)).requestPendingTextMessages();
+            protocol.pollPendingText(listener, last + backgroundPeriod);
+            verify(protocol, times(5)).requestPendingTextMessages();
+            verify(listener, times(5)).onDataArrived("message\r\n".getBytes());
+        }
+    }
+
+    @Test
+    void supportedRemotePollingPacksOnlyRequestedRangesIntoOneCommand() {
+        try (LinkManager link = new LinkManager(); TestStream stream = new TestStream()) {
+            link.setRemoteSupportOperator(1, () -> false, () -> true);
+            IniFileModel ini = IniFileModelMocks.empty();
+            IniFileMetaInfo meta = mock(IniFileMetaInfo.class);
+            doReturn(TARGET_BLOCKING_FACTOR).when(ini).getBlockingFactor();
+            doReturn(meta).when(ini).getMetaInfo();
+            doReturn(1800).when(meta).getOchBlockSize();
+            doReturn(Map.of("a", outputField(4), "b", outputField(300), "c", outputField(1400)))
+                .when(ini).getAllOutputChannels();
+            BinaryProtocol protocol = spy(new BinaryProtocol(link, stream));
+            protocol.setIniFileForUnitTest(ini);
+            List<byte[]> requests = new ArrayList<>();
+            doAnswer(invocation -> {
+                assertEquals(RemoteSupportOutputBatch.COMMAND, invocation.<Character>getArgument(0).charValue());
+                requests.add(invocation.getArgument(1));
+                return new byte[]{0, 1, 2, 3, 4, 5, 6};
+            }).when(protocol).executeCommand(eq(RemoteSupportOutputBatch.COMMAND), any(byte[].class),
+                anyString(), anyInt());
+
+            assertTrue(protocol.requestOutputChannels(OutputChannelDemand.selective(Set.of("a", "b", "c"), 21)));
+            assertEquals(1, requests.size());
+            assertArrayEquals(new byte[]{0, 4, 0, 2, 1, 44, 0, 2, 5, 120, 0, 2}, requests.get(0));
+            OutputChannelSnapshot snapshot = SensorCentral.getInstance().getCurrentSnapshot();
+            assertFalse(snapshot.isFull());
+            assertEquals(21, snapshot.getGeneration());
+            assertEquals(Set.of("a", "b", "c"), snapshot.getRequestedChannels());
+            assertEquals(1, snapshot.getResponse()[5]);
+            assertEquals(3, snapshot.getResponse()[301]);
+            assertEquals(5, snapshot.getResponse()[1401]);
+            assertFalse(snapshot.isRangeValid(6, 1));
+
+            doReturn(new byte[]{(byte) Integration.TS_RESPONSE_UNDERRUN}).when(protocol).executeCommand(
+                eq(RemoteSupportOutputBatch.COMMAND), any(byte[].class), anyString(), anyInt());
+            assertFalse(protocol.requestOutputChannels(OutputChannelDemand.selective(Set.of("a"), 22)));
+            assertSame(snapshot, SensorCentral.getInstance().getCurrentSnapshot());
+
+            doReturn(new byte[]{0, 7, 8}).when(protocol).executeCommand(eq(Integration.TS_OUTPUT_COMMAND),
+                any(byte[].class), anyString());
+            assertTrue(protocol.requestOutputChannels(OutputChannelDemand.selective(Set.of("a"), 22)));
+            assertEquals(7, SensorCentral.getInstance().getCurrentSnapshot().getResponse()[5]);
+        }
+    }
+
+    @Test
+    void scheduledTextUsesOneRemoteExchangeOnlyWhenNegotiated() {
+        for (boolean combined : new boolean[]{false, true}) {
+            try (LinkManager link = new LinkManager(); TestStream stream = new TestStream()) {
+                link.setRemoteSupportOperator(1, () -> false, () -> true, () -> combined);
+                BinaryProtocol protocol = twoByteOutputProtocol(link, stream);
+                doReturn(new byte[]{0, 5, 6, 0, 'o', 'k'}).when(protocol).executeCommand(
+                    eq(RemoteSupportOutputBatch.TEXT_COMMAND), any(byte[].class), anyString(), anyInt());
+                doReturn(new byte[]{0, 5, 6}).when(protocol).executeCommand(
+                    eq(RemoteSupportOutputBatch.COMMAND), any(byte[].class), anyString(), anyInt());
+                doReturn("ok").when(protocol).requestPendingTextMessages();
+                DataListener listener = mock(DataListener.class);
+                protocol.pollOutputsAndText(listener);
+                assertTrue(protocol.isGoodOutputChannels);
+                assertArrayEquals(new byte[]{0, 5, 6}, SensorCentral.getInstance().getCurrentSnapshot().getResponse());
+                verify(listener).onDataArrived("ok\r\n".getBytes());
+                verify(protocol, times(combined ? 0 : 1)).requestPendingTextMessages();
+
+                link.setNeedPullText(false);
+                protocol.pollOutputsAndText(listener);
+                verify(protocol, times(combined ? 1 : 0)).executeCommand(
+                    eq(RemoteSupportOutputBatch.TEXT_COMMAND), any(byte[].class), anyString(), anyInt());
+                verify(protocol, times(combined ? 1 : 2)).executeCommand(
+                    eq(RemoteSupportOutputBatch.COMMAND), any(byte[].class), anyString(), anyInt());
+            }
+        }
+    }
+
+    @Test
+    void badCombinedReplyDoesNotPublishPartialDataOrRepeatTheTextRead() {
+        try (LinkManager link = new LinkManager(); TestStream stream = new TestStream()) {
+            link.setRemoteSupportOperator(1, () -> false, () -> true, () -> true);
+            BinaryProtocol protocol = twoByteOutputProtocol(link, stream);
+            doReturn(new byte[]{0, 5, 6, (byte) 0xff, 'x'}).when(protocol).executeCommand(
+                eq(RemoteSupportOutputBatch.TEXT_COMMAND), any(byte[].class), anyString(), anyInt());
+            doReturn(new byte[]{0, 5, 6}).when(protocol).executeCommand(
+                eq(RemoteSupportOutputBatch.COMMAND), any(byte[].class), anyString(), anyInt());
+            DataListener listener = mock(DataListener.class);
+            OutputChannelSnapshot previous = SensorCentral.getInstance().getCurrentSnapshot();
+            protocol.pollOutputsAndText(listener);
+            assertFalse(protocol.isGoodOutputChannels);
+            assertSame(previous, SensorCentral.getInstance().getCurrentSnapshot());
+            verify(protocol, times(0)).requestPendingTextMessages();
+            verify(listener, times(0)).onDataArrived(any(byte[].class));
+            link.setNeedPullText(false);
+            protocol.pollOutputsAndText(listener);
+            assertTrue(protocol.isGoodOutputChannels);
+            verify(protocol).executeCommand(eq(RemoteSupportOutputBatch.COMMAND), any(byte[].class), anyString(), anyInt());
+        }
+    }
+
+    @Test
+    void oversizedDrainedTextIsDeliveredOnceAndOutputsAreFetchedSeparately() {
+        try (LinkManager link = new LinkManager(); TestStream stream = new TestStream()) {
+            link.setRemoteSupportOperator(1, () -> false, () -> true, () -> true);
+            BinaryProtocol protocol = twoByteOutputProtocol(link, stream);
+            byte[] text = new byte[RemoteSupportOutputBatch.MAX_REPLY_BYTES];
+            java.util.Arrays.fill(text, 1, text.length, (byte) 'x');
+            byte[] reply = RemoteSupportOutputBatch.appendText(new byte[]{0, 5, 6}, text);
+            assertEquals(text.length, reply.length);
+            assertEquals(RemoteSupportOutputBatch.TEXT_ONLY, reply[0]);
+            doReturn(reply).when(protocol).executeCommand(
+                eq(RemoteSupportOutputBatch.TEXT_COMMAND), any(byte[].class), anyString(), anyInt());
+            doReturn(new byte[]{0, 5, 6}).when(protocol).executeCommand(
+                eq(RemoteSupportOutputBatch.COMMAND), any(byte[].class), anyString(), anyInt());
+            DataListener listener = mock(DataListener.class);
+            protocol.pollOutputsAndText(listener);
+            verify(listener).onDataArrived((new String(text, 1, text.length - 1) + "\r\n").getBytes());
+            verify(protocol, times(0)).requestPendingTextMessages();
+            assertTrue(protocol.isGoodOutputChannels);
+        }
+    }
+
+    private static BinaryProtocol twoByteOutputProtocol(LinkManager link, TestStream stream) {
+        IniFileModel ini = IniFileModelMocks.empty();
+        IniFileMetaInfo meta = mock(IniFileMetaInfo.class);
+        doReturn(meta).when(ini).getMetaInfo();
+        doReturn(2).when(meta).getOchBlockSize();
+        doReturn(TARGET_BLOCKING_FACTOR).when(ini).getBlockingFactor();
+        BinaryProtocol protocol = spy(new BinaryProtocol(link, stream));
+        protocol.setIniFileForUnitTest(ini);
+        return protocol;
+    }
+
+    @Test
+    void ownerSharesThreeBlockReadsWithItsLocalPollAndSendsOnlySubscribedBytes() throws Exception {
+        try (LinkManager owner = new LinkManager(); TestStream stream = new TestStream()) {
+            owner.setNeedPullText(false).setCompositeLogicEnabled(false);
+            BinaryProtocol protocol = twoByteOutputProtocol(owner, stream);
+            IniFileModel ini = protocol.getIniFile();
+            IniFileMetaInfo meta = ini.getMetaInfo();
+            doReturn(2248).when(meta).getOchBlockSize();
+            doReturn(true).when(ini).isLittleEndian();
+            List<byte[]> reads = new ArrayList<>();
+            doAnswer(invocation -> {
+                byte[] request = invocation.getArgument(1);
+                reads.add(request);
+                int start = unsignedShort(request, 0);
+                int size = unsignedShort(request, 2);
+                byte[] response = new byte[size + 1];
+                for (int i = 0; i < size; i++) {
+                    response[i + 1] = (byte) (start + i);
+                }
+                return response;
+            }).when(protocol).executeCommand(eq(Integration.TS_OUTPUT_COMMAND), any(byte[].class), anyString());
+            List<byte[]> sent = new ArrayList<>();
+            // Deliberately sparse: a local full view and a remote three-range view share the physical reads.
+            byte[] ranges = {0, 1, 0, 2, 4, 1, 0, 2, 8, 1, 0, 2};
+            AutoCloseable previous = protocol.subscribeRemoteOutputs(ranges, (time, bytes) -> {});
+            AutoCloseable current = protocol.subscribeRemoteOutputs(ranges, (time, bytes) -> sent.add(bytes));
+            previous.close();
+            assertTrue(protocol.pollRemoteStreamIfDue());
+            assertEquals(3, reads.size());
+            assertOutputRequest(reads.get(0), 0, 1024);
+            assertOutputRequest(reads.get(1), 1024, 1024);
+            assertOutputRequest(reads.get(2), 2048, 200);
+            assertArrayEquals(new byte[]{1, 2, 1, 2, 1, 2}, sent.get(0));
+            protocol.pollOutputsAndText(mock(DataListener.class));
+            assertEquals(3, reads.size(), "regular owner polling must reuse the acquisition");
+            assertTrue(SensorCentral.getInstance().getCurrentSnapshot().getSampledAtMillis() > 0);
+            current.close();
+            assertFalse(protocol.pollRemoteStreamIfDue());
+            assertNull(protocol.subscribeRemoteOutputs(new byte[]{0, 1, 0, 0}, (time, bytes) -> {}));
+        }
+    }
+
+    @Test
+    void ownerReturnsAlreadyDrainedTextAndKeepsOutputsIfTextIsUnavailable() {
+        try (LinkManager link = new LinkManager(); TestStream stream = new TestStream()) {
+            BinaryProtocol protocol = twoByteOutputProtocol(link, stream);
+            byte[] range = {0, 0, 0, 2};
+            doReturn(new byte[]{0, 5, 6}).when(protocol).executeCommand(
+                eq(Integration.TS_OUTPUT_COMMAND), any(byte[].class), anyString());
+            AtomicBoolean active = new AtomicBoolean(true);
+            doAnswer(invocation -> {
+                active.set(false);
+                return new byte[]{0, 'x'};
+            }).when(protocol).executeCommand(eq(Integration.TS_GET_TEXT), anyString());
+            assertArrayEquals(new byte[]{0, 5, 6, 0, 'x'}, protocol.readRemoteOutputBatch(range, true, active::get));
+
+            doReturn(new byte[]{(byte) Integration.TS_RESPONSE_UNRECOGNIZED_COMMAND}).when(protocol).executeCommand(
+                eq(Integration.TS_GET_TEXT), anyString());
+            assertArrayEquals(new byte[]{0, 5, 6}, protocol.readRemoteOutputBatch(range, true, () -> true));
+        }
+    }
+
+    @Test
+    void remoteBatchLetsTheActiveReadFinishBeforeReportingDeadline() {
+        try (LinkManager link = new LinkManager(); TestStream stream = new TestStream()) {
+            IniFileModel ini = IniFileModelMocks.empty();
+            IniFileMetaInfo meta = mock(IniFileMetaInfo.class);
+            doReturn(TARGET_BLOCKING_FACTOR).when(ini).getBlockingFactor();
+            doReturn(meta).when(ini).getMetaInfo();
+            doReturn(1800).when(meta).getOchBlockSize();
+            BinaryProtocol protocol = spy(new BinaryProtocol(link, stream));
+            protocol.setIniFileForUnitTest(ini);
+            AtomicBoolean batchActive = new AtomicBoolean(true);
+            AtomicInteger ecuReads = new AtomicInteger();
+            doAnswer(invocation -> {
+                ecuReads.incrementAndGet();
+                batchActive.set(false);
+                return new byte[]{0, 1, 2};
+            }).when(protocol).executeCommand(eq(Integration.TS_OUTPUT_COMMAND), any(byte[].class), anyString());
+
+            assertArrayEquals(new byte[]{(byte) Integration.TS_RESPONSE_UNDERRUN},
+                protocol.readRemoteOutputBatch(new byte[]{0, 4, 0, 2, 1, 44, 0, 2}, true, batchActive::get));
+            assertEquals(1, ecuReads.get());
+            verify(protocol, times(0)).executeCommand(eq(Integration.TS_GET_TEXT), anyString());
+        }
+    }
+
+    @Test
+    void closingTcpStreamUnblocksPendingPacketRead() throws Exception {
+        ExecutorService reader = Executors.newSingleThreadExecutor();
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocket listener = new ServerSocket(0, 1, loopback);
+             Socket peer = new Socket(loopback, listener.getLocalPort());
+             TcpIoStream stream = new TcpIoStream("close during packet read", listener.accept())) {
+            CountDownLatch reading = new CountDownLatch(1);
+            Future<byte[]> response = reader.submit(() -> {
+                reading.countDown();
+                return stream.getDataBuffer().getPacket(10_000, "pending packet");
+            });
+            assertTrue(reading.await(2, TimeUnit.SECONDS));
+            stream.close();
+            assertNull(response.get(2, TimeUnit.SECONDS));
+        } finally {
+            reader.shutdownNow();
+        }
+    }
+
+    @Test
     public void issue10170FailedRangeDoesNotPublishPartialSnapshot() throws ReflectiveOperationException {
         TestStream stream = new TestStream();
         BinaryProtocol protocol = createProtocol(stream);
@@ -397,6 +869,211 @@ public class BinaryProtocolTest {
             assertSame(before, SensorCentral.getInstance().getCurrentSnapshot());
         } finally {
             stream.close();
+        }
+    }
+
+    @Test
+    public void scatterInstallsOncePerLayoutAndRecoversFromResetAndBusyReplies() {
+        LinkManager link = new LinkManager();
+        java.util.concurrent.atomic.AtomicLong clock = new java.util.concurrent.atomic.AtomicLong(1000);
+        try (TestStream stream = new TestStream()) {
+            BinaryProtocol protocol = spy(new BinaryProtocol(link, stream, null, clock::get));
+            IniFileModel ini = IniFileModelMocks.empty();
+            IniFileMetaInfo meta = mock(IniFileMetaInfo.class);
+            doReturn(meta).when(ini).getMetaInfo();
+            doReturn(ByteOrder.BIG_ENDIAN).when(meta).getByteOrder();
+            doReturn(100).when(meta).getOchBlockSize();
+            doReturn(1024).when(ini).getBlockingFactor();
+            IniField first = new com.opensr5.ini.field.ScalarIniField("first", 2, "", com.rusefi.config.FieldType.UINT16, 1, "0", 0);
+            IniField last = new com.opensr5.ini.field.ScalarIniField("last", 80, "", com.rusefi.config.FieldType.UINT8, 1, "0", 0);
+            doReturn(java.util.Map.of("first", first, "last", last)).when(ini).getAllOutputChannels();
+            protocol.setIniFileForUnitTest(ini);
+            doReturn(true).when(protocol).supportsScatter();
+            doReturn(false).when(protocol).isSinglePageController();
+
+            List<byte[]> tables = new ArrayList<>();
+            doAnswer(call -> {
+                tables.add(call.getArgument(1));
+                return new byte[]{0};
+            }).when(protocol).executeCommand(eq(Integration.TS_CHUNK_WRITE_COMMAND), any(byte[].class), anyString());
+            doReturn(new byte[]{0, 0x12, 0x34, 0x56}, new byte[]{0, 0x12, 0x34, 0x57},
+                    new byte[]{0, 0x78}, new byte[]{0}, new byte[]{0, 0x79},
+                    new byte[]{(byte) Integration.TS_RESPONSE_OVERRUN},
+                    new byte[]{(byte) Integration.TS_RESPONSE_UNRECOGNIZED_COMMAND})
+                    .when(protocol).executeCommand(eq(Integration.TS_GET_SCATTERED_GET_COMMAND), anyString());
+            AtomicInteger rangeReads = new AtomicInteger();
+            doAnswer(call -> {
+                rangeReads.incrementAndGet();
+                return new byte[]{0, 42};
+            }).when(protocol).executeCommand(eq(Integration.TS_OUTPUT_COMMAND), any(byte[].class), anyString());
+
+            OutputChannelDemand both = OutputChannelDemand.selective(java.util.Set.of("first", "last"), 1);
+            assertTrue(protocol.requestOutputChannels(both));
+            assertTrue(protocol.requestOutputChannels(both));
+            assertEquals(1, tables.size());
+            byte[] expected = new byte[262];
+            byte[] prefix = {1, 0, 0, 0, 1, 0, 0x40, 2, 0x20, 80};
+            System.arraycopy(prefix, 0, expected, 0, prefix.length);
+            assertArrayEquals(expected, tables.get(0));
+            OutputChannelSnapshot snapshot = SensorCentral.getInstance().getCurrentSnapshot();
+            assertTrue(snapshot.isRangeValid(2, 2));
+            assertTrue(snapshot.isRangeValid(80, 1));
+            assertFalse(snapshot.isRangeValid(4, 1));
+            assertArrayEquals(new byte[]{0x12, 0x34}, java.util.Arrays.copyOfRange(snapshot.getResponse(), 3, 5));
+            assertEquals(0x57, snapshot.getResponse()[81]);
+
+            OutputChannelDemand small = OutputChannelDemand.selective(Collections.singleton("last"), 2);
+            assertTrue(protocol.requestOutputChannels(small));
+            expected[6] = 0x20;
+            expected[7] = 80;
+            expected[8] = expected[9] = 0;
+            assertArrayEquals(expected, tables.get(1));
+            assertFalse(SensorCentral.getInstance().getCurrentSnapshot().isRangeValid(2, 1));
+            assertTrue(protocol.requestOutputChannels(small)); // Empty table after ECU reset
+            assertEquals(42, SensorCentral.getInstance().getCurrentSnapshot().getResponse()[81]);
+            clock.addAndGet(1001);
+            assertTrue(protocol.requestOutputChannels(small));
+            assertEquals(0x79, SensorCentral.getInstance().getCurrentSnapshot().getResponse()[81]);
+            assertArrayEquals(expected, tables.get(2));
+            assertTrue(protocol.requestOutputChannels(small)); // Flash-busy
+            assertTrue(protocol.requestOutputChannels(small)); // Backoff
+            assertEquals(3, tables.size());
+            clock.addAndGet(1001);
+            assertTrue(protocol.requestOutputChannels(small)); // Unsupported
+            clock.addAndGet(1001);
+            assertTrue(protocol.requestOutputChannels(small)); // Range reads for the rest of the session
+            assertEquals(4, tables.size());
+            assertEquals(5, rangeReads.get());
+        } finally {
+            link.COMMUNICATION_EXECUTOR.shutdownNow();
+        }
+    }
+
+    private static final class RecordingIniProvider implements IniFileProvider {
+        final List<LookupCall> lookups = new ArrayList<>();
+        final List<String> events;
+        final boolean cancelFirstLookup;
+        IniFileModel ini;
+        Runnable cancelConnection = () -> {};
+        boolean pickerRequested;
+        String pickerSignature;
+        String pickerPort;
+        long pickerGeneration;
+
+        RecordingIniProvider(List<String> events, boolean cancelFirstLookup) {
+            this.events = events;
+            this.cancelFirstLookup = cancelFirstLookup;
+        }
+
+        @Override
+        public IniFileModel provide(String signature) throws IniNotFoundException {
+            throw new IniNotFoundException("unexpected unscoped INI lookup");
+        }
+
+        @Override
+        public IniFileModel provide(String signature, String port, long generation,
+                                    java.util.function.BooleanSupplier connectionCurrent)
+                throws IniNotFoundException {
+            lookups.add(new LookupCall(signature, port, generation, connectionCurrent));
+            events.add("lookup-" + lookups.size());
+            if (lookups.size() == 1) {
+                if (cancelFirstLookup) {
+                    cancelConnection.run();
+                    throw new IniNotFoundException("INI lookup cancelled because the connection is no longer current");
+                }
+                throw new IniNotFoundException("matching INI unavailable");
+            }
+            reportProgress(signature, port, generation, connectionCurrent,
+                com.opensr5.ini.IniLocator.LookupStage.COMPLETE, 0, 0);
+            return ini;
+        }
+
+        @Override
+        public void reportProgress(String signature, String port, long generation,
+                                   java.util.function.BooleanSupplier connectionCurrent,
+                                   com.opensr5.ini.IniLocator.LookupStage stage, int completed, int total) {
+            if (connectionCurrent.getAsBoolean()) {
+                events.add(stage.name());
+            }
+        }
+
+        @Override
+        public void requestManualPicker(String signature, String port, long generation,
+                                        java.util.function.BooleanSupplier connectionCurrent) {
+            if (connectionCurrent.getAsBoolean()) {
+                pickerRequested = true;
+                pickerSignature = signature;
+                pickerPort = port;
+                pickerGeneration = generation;
+                events.add("manual-picker");
+            }
+        }
+    }
+
+    private static final class LookupCall {
+        final String signature;
+        final String port;
+        final long generation;
+        final java.util.function.BooleanSupplier connectionCurrent;
+
+        LookupCall(String signature, String port, long generation,
+                   java.util.function.BooleanSupplier connectionCurrent) {
+            this.signature = signature;
+            this.port = port;
+            this.generation = generation;
+            this.connectionCurrent = connectionCurrent;
+        }
+    }
+
+    private static void stubFsImageResponses(BinaryProtocol protocol, byte[] image,
+                                             List<String> events, boolean failAtSize) {
+        doAnswer(invocation -> {
+            char command = invocation.getArgument(0);
+            byte[] payload = invocation.getArgument(1);
+            if (command == Integration.TS_READ32_COMMAND) {
+                int page = readIntLe(payload, 0);
+                if (page == FsImageReader.TS_PAGE_FS_IMAGE_SIZE) {
+                    events.add("ECU_IMAGE_SIZE_COMMAND");
+                    if (failAtSize) {
+                        return new byte[]{Integration.TS_RESPONSE_OK, 0, 0, 0, 0};
+                    }
+                    return new byte[]{Integration.TS_RESPONSE_OK,
+                        (byte) image.length, (byte) (image.length >>> 8),
+                        (byte) (image.length >>> 16), (byte) (image.length >>> 24)};
+                }
+                int offset = readIntLe(payload, 4);
+                int count = readIntLe(payload, 8);
+                byte[] response = new byte[count + 1];
+                response[0] = Integration.TS_RESPONSE_OK;
+                System.arraycopy(image, offset, response, 1, count);
+                return response;
+            }
+            if (command == Integration.TS_CRC32_CHECK_COMMAND) {
+                int crc = IoHelper.getCrc32(image);
+                return new byte[]{Integration.TS_RESPONSE_OK, (byte) (crc >>> 24),
+                    (byte) (crc >>> 16), (byte) (crc >>> 8), (byte) crc};
+            }
+            throw new AssertionError("unexpected command " + command);
+        }).when(protocol).executeCommand(anyChar(), any(byte[].class), anyString());
+    }
+
+    private static int readIntLe(byte[] bytes, int offset) {
+        return (bytes[offset] & 0xff)
+            | ((bytes[offset + 1] & 0xff) << 8)
+            | ((bytes[offset + 2] & 0xff) << 16)
+            | ((bytes[offset + 3] & 0xff) << 24);
+    }
+
+    private static byte[] readResource(String name) throws Exception {
+        try (InputStream in = BinaryProtocolTest.class.getResourceAsStream(name)) {
+            assertNotNull(in, "test resource not found on classpath: " + name);
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buffer = new byte[8192];
+            int read;
+            while ((read = in.read(buffer)) != -1) {
+                out.write(buffer, 0, read);
+            }
+            return out.toByteArray();
         }
     }
 

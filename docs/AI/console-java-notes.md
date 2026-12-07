@@ -34,6 +34,15 @@ displayed (key events are retargeted to the absent focus owner), so a test can s
 nothing. Invoke the component's own listeners or bound actions directly (see
 `SettingsSearchPopupTest.theTabBarBoxOpensTheSearchWithWhatWasTyped`).
 
+### Native Robot tests on a desktop
+
+Tests that drive real windows with `java.awt.Robot` only run on a non-headless desktop and are
+flaky unless they handle two things. `Robot` returns, even with `setAutoWaitForIdle(true)`,
+before the OS has delivered the native mouse event to Java, so check the result on the EDT
+repeatedly until it holds rather than once. Windows may also open the test window behind the
+IDE, where the robot's mouse lands on the IDE instead; keep the test window always on top for
+the test. `CalibrationPanelWorkspaceTest` has `bringToFront` and `awaitOnEdt` for both.
+
 ### Option-pane dialogs keep their first size
 
 `JOptionPane.showConfirmDialog` sizes its dialog once and does not grow it. If the content's
@@ -42,6 +51,16 @@ drops every row to its minimum size: a `JScrollPane` collapses to about one row.
 preferred size constant while it is edited: give scroll panes a minimum equal to their preferred
 size, reserve fixed-size slots for changing content, and switch alternatives with `CardLayout`
 rather than `setVisible` (see `CustomIndicatorDialog`, `contentKeepsItsSizeWhileEditing`).
+
+### Button labels must never end in "..."
+
+A button laid out at exactly its preferred width can still paint a shortened label such as
+"Open Quick Ass..." on a scaled Windows display (125 %, 150 %, ...). Swing measures the text
+without the display scale but paints it in device pixels, where it can come out a few pixels wider.
+A layout that sizes buttons to their preferred width with nothing to spare (`FlowLayout`, a
+right-aligned row) sizes such buttons with `FullTextWidth.preferredWidth`, as
+`ConnectionHelpSection.ToolRowLayout` does. `FullTextWidthTest` checks labels at display scales
+from 1 to 2.5.
 
 ### Swing clicks on drag-enabled components
 
@@ -69,6 +88,34 @@ to the ECU image (689.4757 becomes 689.48). Byte comparisons between an `.msq` a
 a live image report such values as changed. Restore points compare and restore
 only values that differ as shown (`RestorePointDiff.asShown`,
 `[tag:restore_point_rounding]`).
+
+For fields with dynamic units, TunerStudio saves the displayed number and a
+resolved unit label; the Console saves the base-scaled number and the literal
+INI units expression. When opening or migrating a TunerStudio tune, evaluate
+the source scale and translation with the selectors saved in that tune, before
+comparing against destination values or applying field migrations. A unit label
+alone is unreliable: some older INIs label temperature fields `psi` but use
+the Fahrenheit formula. MSQ `<pcVariable>` values can supply selectors but
+have no ECU storage. The offline lambda table importer uses the cell values
+to distinguish AFR from lambda even when labels or selectors are stale.
+
+The offline file loader builds its main-page image with `Msq.asImage` before
+the UI opens the tune. The restore-point preview overlays saved fields with
+`Msq.applyOnto`. Both paths need the same scalar and array display conversion
+as offline preparation, including nonzero translation for Fahrenheit arrays.
+Test the file loader and preview directly: a passing `openOffline` test alone
+does not exercise either image path.
+
+### Gear-bin units on tune import
+
+An MSQ and its matching INI can spell the same gear unit `gear N°` and
+`gear NÂ°` in either order: TunerStudio MSQs can declare Latin-1 for UTF-8
+bytes, and tunes saved before `IniFileReaderUtil` pinned INI decoding to
+UTF-8 can carry labels mis-decoded by the platform charset (Windows-1252 on
+Windows under the bundled Java 17). `isMisdecodedUtf8` accepts both
+directions. The gear-bin values need no conversion. A regression check using
+real files should run the offline loader with both
+`-Dfile.encoding=windows-1252` and `-Dfile.encoding=UTF-8`.
 
 ## Console keyboard shortcuts
 

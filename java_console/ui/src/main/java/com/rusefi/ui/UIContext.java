@@ -2,10 +2,12 @@ package com.rusefi.ui;
 
 import com.opensr5.ConfigurationImage;
 import com.opensr5.ini.IniFileModel;
+import com.rusefi.UiProperties;
 import com.rusefi.binaryprotocol.BinaryProtocol;
 import com.rusefi.ini.IniFileState;
 import com.rusefi.io.CommandQueue;
 import com.rusefi.io.LinkManager;
+import com.rusefi.io.UpdateOperationCallbacks.FirmwareProgress;
 import com.rusefi.core.preferences.storage.Node;
 import com.rusefi.sensor_logs.SensorLogger;
 import com.rusefi.ui.widgets.tune.IndicatorStripSettings;
@@ -14,6 +16,7 @@ import com.rusefi.ui.RemoteSupportOperatorSession;
 import org.jetbrains.annotations.NotNull;
 
 import javax.swing.JComponent;
+import javax.swing.SwingUtilities;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -34,6 +37,7 @@ public class UIContext {
     private volatile RemoteSupportOperatorSession remoteSupportSession;
     private volatile boolean remoteOperator;
     private volatile String remoteSupportStatus;
+    private volatile FirmwareProgress remoteFirmwareProgress;
     private final List<Consumer<String>> remoteSupportStatusListeners = new CopyOnWriteArrayList<>();
     private BinaryProtocol standaloneWizardProtocol;
     private final Set<WizardStepDescriptor> shownStandaloneWizards = new HashSet<>();
@@ -69,7 +73,7 @@ public class UIContext {
      */
     public UIContext(com.rusefi.core.io.ConnectedEcuTarget connectedEcuTarget) {
         this.linkManager = new LinkManager(connectedEcuTarget);
-        if (System.getProperty("rusefi.supportRelayUrl") != null) {
+        if (UiProperties.getRemoteRelayUrl() != null) {
             // Composite reads enable ECU logging and are rejected by the read-only support endpoint.
             this.linkManager.setCompositeLogicEnabled(false);
         }
@@ -124,6 +128,26 @@ public class UIContext {
         return remoteSupportStatus;
     }
 
+    public FirmwareProgress getRemoteFirmwareProgress() {
+        return remoteFirmwareProgress;
+    }
+
+    public boolean hasRemoteSupportSession() {
+        return remoteSupportSession != null;
+    }
+
+    public boolean canRequestFirmwareReview() {
+        RemoteSupportOperatorSession session = remoteSupportSession;
+        return session != null && session.canRequestFirmwareReview();
+    }
+
+    public void requestFirmwareReview() {
+        RemoteSupportOperatorSession session = remoteSupportSession;
+        if (session != null) {
+            session.requestFirmwareReview();
+        }
+    }
+
     public void addRemoteSupportStatusListener(Consumer<String> listener) {
         remoteSupportStatusListeners.add(listener);
     }
@@ -132,8 +156,21 @@ public class UIContext {
     public void attachRemoteOperator(RemoteSupportOperatorSession session) {
         remoteOperator = true;
         remoteSupportSession = session;
-        linkManager.setRemoteSupportOperator(session.getLocalPort(), this::isRemoteTuningAllowed);
-        setRemoteSupportStatus("Connecting to relay; ECU writes blocked until owner grant (read-only).");
+        session.setFirmwareProgressListener(progress -> remoteFirmwareProgress = progress);
+        session.setEcuTransportListener(connected -> SwingUtilities.invokeLater(() -> {
+            if (remoteSupportSession != session) {
+                return;
+            }
+            if (connected) {
+                linkManager.reconnectRemoteSupport();
+            } else {
+                linkManager.disconnect();
+            }
+        }));
+        linkManager.setRemoteSupportOperator(session.getLocalPort(), this::isRemoteTuningAllowed,
+            session::supportsOutputBatch, session::canBatchRemoteOutputText);
+        linkManager.setRemoteTelemetryTransport(session::supportsTelemetryStream, session::subscribeTelemetry);
+        setRemoteSupportStatus("Connecting to the remote ECU…");
     }
 
     /** Intentional detach or main-window disposal. */
@@ -144,7 +181,7 @@ public class UIContext {
             remoteSupportSession = null;
         }
         linkManager.disconnect();
-        setRemoteSupportStatus("Detached from remote ECU.");
+        setRemoteSupportStatus("Disconnected from the remote ECU.");
     }
 
     /** Relay callbacks may arrive from its WebSocket thread. */
@@ -157,8 +194,9 @@ public class UIContext {
 
     /** A lost owner/relay ends the operator transport; do not let the TCP watchdog reconnect it. */
     public void remoteSupportEnded(String reason) {
+        remoteSupportSession = null;
         setRemoteSupportStatus(reason);
-        linkManager.disconnect();
+        SwingUtilities.invokeLater(linkManager::disconnect);
     }
 
     private final List<Consumer<Boolean>> offlineModeListeners = new ArrayList<>();
