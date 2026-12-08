@@ -186,6 +186,28 @@ session `ConfigurationImage`; field widgets read and write values through
 the INI's offsets, types, scales, and units. Sections can be detached into
 separate windows and restored with the window layout.
 
+Enable and visibility conditions of dialog rows, including `commandButton`
+rows, are evaluated in `CalibrationDialogWidget` against the working image
+and the latest output-channel values (`ExpressionEvaluator.resolveLiveVariables`).
+The widget subscribes to the output channels its shown conditions use, so a
+row follows live state such as `hasIgnitionVoltage` while its page is active.
+Named conditions declared under `[OutputChannels]`, such as `isPpsPrimary`,
+resolve to 1 or 0. A condition that cannot be evaluated, for example before
+any output data arrives, leaves the row enabled and visible.
+
+Calibration commands return their result through output channels
+(`[tag:maintained_ecu_constant]`). The firmware publishes `calibrationMode`
+with `calibrationValue`/`calibrationValue2` for a short time, and the INI's
+`[ConstantsExtensions]` `maintainConstantValue = setting, { expression }`
+entries say which setting takes the value. `IniFileModel.getMaintainedConstantExpressions`
+holds the entries for ECU settings; entries for `[PcVariables]` stay in
+`getMaintainedPcVariableExpressions`. An active `CalibrationDialogWidget`
+evaluates them when their output channels change, writes changed main-page
+scalar settings into its working image, redraws the page and reports one
+ordinary edit, which reaches undo and the ECU like a typed value. Nothing is
+applied while no Tuning page is active, so a result reported during that
+time is not captured.
+
 The tune image has several distinct meanings:
 
 | Image or state | What it represents |
@@ -200,7 +222,14 @@ owns Undo, Redo, Discard, Load, Save, and Burn controls. Edits are grouped
 into undo steps after a short idle period (`IDLE_TIMEOUT_MS`). One-shot edits
 end the current step before and after themselves (`flushBeforeNavigate`,
 `[tag:undo_boundary]`), so each one is its own step even when it follows
-another quickly. A separate short debounce sends
+another quickly. Typing in a setting's text field writes every keystroke into
+the tune, so it stays one step until that field loses focus or another setting
+changes; Undo commits an open step before taking it back. Ctrl+Z / Ctrl+Y and
+Edit › Undo / Redo press the same buttons (`[tag:tune_undo_keys]`): the keys are
+bound on the Tuning toolbar, its Gauges copy and each detached page window, so
+they act only where the tune is on screen, and the Edit menu only shows them.
+While a cell or axis value is being typed, Ctrl+Z cancels that typing first.
+A separate short debounce sends
 a snapshot of the working image to the ECU while connected.
 `BinaryProtocol.uploadChangesWithoutBurn` compares it with the ECU image and
 writes only changed byte ranges to ECU RAM. The engine can respond to those
@@ -411,8 +440,15 @@ data logs, and the third displays ECU composite events.
 
 ## Device maintenance and software updates
 
-The [`DevicePane`](../../java_console/ui/src/main/java/com/rusefi/DevicePane.java)
-renders the shared session state and available hardware. Its
+Both windows show ECU firmware under one tab title, **ECU Firmware**, and one
+card built by
+[`EcuFirmwareTab.createCard`](../../java_console/ui/src/main/java/com/rusefi/ui/basic/EcuFirmwareTab.java)
+(`[tag:ecu_firmware_card]`): the startup window from `StartupFrame`, the main
+window from [`DevicePane`](../../java_console/ui/src/main/java/com/rusefi/DevicePane.java).
+Change the card layout there, not in either window. Saved tab selections and
+tab orders written under the old titles ("Device", "Update ECU firmware") map
+to the new title through `EcuFirmwareTab.currentTitle`. In the main window,
+`DevicePane` renders the shared session state and available hardware. Its
 [`ProgramSelector`](../../java_console/ui/src/main/java/com/rusefi/maintenance/ProgramSelector.java)
 offers firmware actions appropriate to the detected live ECU, DFU device,
 or OpenBLT bootloader. The exact flash route depends on the board, bundle,
@@ -427,7 +463,7 @@ which supplies progress and ensures exclusive job ownership. Before a
 startup-window job opens the ECU port, the splash connection is released.
 During a main-window firmware job, the session becomes `FLASHING`, the
 watchdog is paused, the scanner is suspended, and live tabs are disabled.
-When a device is seen only in DFU or OpenBLT, the Console keeps Device and
+When a device is seen only in DFU or OpenBLT, the Console keeps ECU Firmware and
 other offline-capable tabs available while avoiding frozen live views.
 After the job, scanning and connection recovery resume.
 
@@ -439,9 +475,13 @@ among multiple candidate ECUs. See
 for related device transition details.
 
 [`Autoupdate`](../../java_console/autoupdate/src/main/java/com/rusefi/autoupdate/Autoupdate.java)
-updates the **Console application** itself. It checks in the background
-when enabled; a downloaded replacement JAR is finalized on the next
-launch. That path is separate from flashing ECU firmware through Device.
+updates the **rusEFI Tuner** (the Console program) itself. It checks in the
+background when enabled; a downloaded replacement JAR is finalized on the next
+launch. That path is separate from flashing ECU firmware through the ECU
+Firmware tab: its state, action and auto-update setting appear only in the
+`TunerUpdateButton` (the product name in the title bar), the Help menu and
+the `TunerUpdateWindow` they open, in both
+windows, never in the ECU Firmware card (`[tag:tuner_vs_ecu_update_wording]`).
 
 ### Console channel and ECU firmware branch
 
@@ -451,7 +491,19 @@ Lima or Lima-Dev ECU. Ordinary ECU updates resolve firmware for the live ECU's
 board and branch, not the firmware shipped with the Console. Downloads are
 isolated from the installed Console and checked against their release metadata
 before use. Unknown identities and mismatched artifacts block automatic updates.
+The firmware card names the LTS branch when it confirms a newer build or a
+current build. A catalog can identify a build by its SHA without publishing
+its build date; the missing date does not invalidate that comparison. In the
+connected Device tab, the normal firmware check can supply the date from the
+downloaded application filename when its release metadata and SHA match the
+unique latest catalog build. The archive directory timestamp is not a build date.
+If the ECU reports no build SHA, an exact match to the firmware signature in
+that build’s bundled INI can also confirm it is current. Matching dates alone
+cannot establish that, and a conflicting ECU SHA takes precedence.
 
+A board integration can offer **Upgrade to Lima (stable)** on a connected Kansas
+ECU. This is a separate confirmed migration; **Update firmware** on Kansas
+still selects Kansas. The board policy checks the source before handoff.
 A connected Lima ECU offers separate **Switch to Lima-dev** and
 **Switch to dev** actions. A Lima-Dev ECU offers only **Switch to dev**.
 All branch switches require a warning confirmation; cancelling does not start
@@ -480,7 +532,7 @@ This has several consequences when reading the source:
 
 - Offline mode exposes tune and other offline-capable work, but no live
   sensor values or ECU commands.
-- The Device tab changes controls with `CONNECTED`, `FLASHING`, and
+- The ECU Firmware tab (`DevicePane`) changes controls with `CONNECTED`, `FLASHING`, and
   bootloader states. It does not own the link watchdog or hardware scanner.
 - Manage Tunes depends on bundle tune-management metadata being available.
 - Some tabs are supplied by `ServiceLoader` providers, so they may not be

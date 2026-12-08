@@ -39,6 +39,7 @@ import java.util.Optional;
 import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 
 import static com.devexperts.logging.Logging.getLogging;
 import static com.rusefi.tune_manifest.TuneManifestHelper.getLocalFolder;
@@ -64,9 +65,14 @@ public class TuneManagementTab {
     private final AtomicBoolean awaitingCompletion = new AtomicBoolean(false);
     private final AtomicInteger tuneLoadSequence = new AtomicInteger();
     private final Object tuneLoadLock = new Object();
+    private AvailableHardware lastTuneHardware;
+    private List<TuneModel> allTunes;
+    private boolean tuneSnapshotRequested;
+    private boolean tuneSelectionFailed;
     private final UIContext uiContext;
     private final Optional<TuneManifestExtension> manifestExtension;
-    private final String tunesManifestUrl = getTunesManifestUrl();
+    private final String tunesManifestUrl;
+    private final TuneManifestDownloader tuneManifestDownloader;
     private List<TuneModel> tunes = new ArrayList<>();
 
     /** [tag:offline_tune] Hands an offline-loaded tune back to the splash so it can open the console on the shared uiContext. */
@@ -80,7 +86,7 @@ public class TuneManagementTab {
                              Runnable showTuneTab,
                              java.util.function.BiConsumer<IniFileModel, ConfigurationImage> offlineConsoleLauncher) {
         this(connectivityContext, uiContext, importTuneControl, singleAsyncJobExecutor, statusPanelTuneTab,
-            showTuneTab, offlineConsoleLauncher, true);
+            showTuneTab, offlineConsoleLauncher, true, null, null, null);
     }
 
     public TuneManagementTab(ConnectivityContext connectivityContext,
@@ -89,7 +95,20 @@ public class TuneManagementTab {
                              StatusPanel statusPanelTuneTab,
                              Runnable showTuneTab) {
         this(connectivityContext, uiContext, null, singleAsyncJobExecutor, statusPanelTuneTab,
-            showTuneTab, null, false);
+            showTuneTab, null, false, null, null, null);
+    }
+
+    /** Test seam for TuneManagementTabTest: control the manifest source without network access. */
+    TuneManagementTab(ConnectivityContext connectivityContext,
+                      UIContext uiContext,
+                      SingleAsyncJobExecutor singleAsyncJobExecutor,
+                      StatusPanel statusPanelTuneTab,
+                      Runnable showTuneTab,
+                      Optional<TuneManifestExtension> manifestExtension,
+                      String tunesManifestUrl,
+                      TuneManifestDownloader tuneManifestDownloader) {
+        this(connectivityContext, uiContext, null, singleAsyncJobExecutor, statusPanelTuneTab,
+            showTuneTab, null, false, manifestExtension, tunesManifestUrl, tuneManifestDownloader);
     }
 
     private TuneManagementTab(ConnectivityContext connectivityContext,
@@ -98,20 +117,32 @@ public class TuneManagementTab {
                               SingleAsyncJobExecutor singleAsyncJobExecutor,
                               StatusPanel statusPanelTuneTab,
                               Runnable showTuneTab,
-                               @Nullable java.util.function.BiConsumer<IniFileModel, ConfigurationImage> offlineConsoleLauncher,
-                               boolean showSplashControls) {
+                              @Nullable java.util.function.BiConsumer<IniFileModel, ConfigurationImage> offlineConsoleLauncher,
+                              boolean showSplashControls,
+                              @Nullable Optional<TuneManifestExtension> manifestExtensionForTests,
+                              @Nullable String tunesManifestUrlForTests,
+                              @Nullable TuneManifestDownloader tuneManifestDownloaderForTests) {
         this.uiContext = uiContext;
         this.offlineConsoleLauncher = offlineConsoleLauncher;
         Optional<TuneManifestExtension> loadedExtension;
         RuntimeException extensionLoadError;
-        try {
-            loadedExtension = TuneManifestExtension.load();
+        if (manifestExtensionForTests != null) {
+            loadedExtension = manifestExtensionForTests;
             extensionLoadError = null;
-        } catch (RuntimeException e) {
-            loadedExtension = Optional.empty();
-            extensionLoadError = e;
+        } else {
+            try {
+                loadedExtension = TuneManifestExtension.load();
+                extensionLoadError = null;
+            } catch (RuntimeException e) {
+                loadedExtension = Optional.empty();
+                extensionLoadError = e;
+            }
         }
         manifestExtension = loadedExtension;
+        tunesManifestUrl = tunesManifestUrlForTests == null ? getTunesManifestUrl() : tunesManifestUrlForTests;
+        this.tuneManifestDownloader = tuneManifestDownloaderForTests == null
+            ? TuneManagementTab::downloadTunes
+            : tuneManifestDownloaderForTests;
         final RuntimeException finalExtensionLoadError = extensionLoadError;
 
         Component importTuneButton = showSplashControls ? importTuneControl.getContent() : null;
@@ -179,7 +210,7 @@ public class TuneManagementTab {
                 TuneModel model = tunes.get(row);
                 String localFolderForSpecificUrl = getLocalFolder(tunesManifestUrl);
                 String tuneFileName = localFolderForSpecificUrl + model.getSaferLocalFileName();
-                if (!new File(tuneFileName).exists()) {
+                if (model.isError() || !new File(tuneFileName).exists()) {
                     showImportError("Failed to load " + model.getUrl(), statusPanelTuneTab, showTuneTab);
                 } else if (!singleAsyncJobExecutor.isNotInProgress()) {
                     showImportError("Another job is already running, please wait.", statusPanelTuneTab, showTuneTab);
@@ -302,9 +333,14 @@ public class TuneManagementTab {
 
     private void loadTunes(String tunesManifestUrl, AvailableHardware hardware) {
         int loadSequence = tuneLoadSequence.incrementAndGet();
+        if (manifestExtension.isPresent()) {
+            tuneSnapshotRequested = true;
+        }
         runOnEdt(() -> {
             if (loadSequence == tuneLoadSequence.get()) {
-                tunes = new ArrayList<>();
+                if (!manifestExtension.isPresent()) {
+                    tunes = new ArrayList<>();
+                }
                 status.setText("Downloading tunes...");
                 showTuneTable();
                 tableModel.fireTableDataChanged();
@@ -317,27 +353,18 @@ public class TuneManagementTab {
                     return;
                 }
                 try {
-                    String warning = manifestExtension.isPresent()
-                        ? manifestExtension.get().getSelectionWarning(hardware)
-                        : null;
-                    if (warning != null) {
-                        SwingUtilities.invokeLater(() -> {
-                            if (loadSequence == tuneLoadSequence.get()) {
-                                status.setText(warning);
-                            }
-                        });
-                    }
                     TuneManifestHelper.Callback callback = downloadedTunes -> SwingUtilities.invokeLater(() -> {
                         if (loadSequence == tuneLoadSequence.get()) {
-                            displayTunes(downloadedTunes, warning);
+                            if (manifestExtension.isPresent()) {
+                                allTunes = downloadedTunes;
+                                selectTunesForHardware(lastTuneHardware);
+                            } else {
+                                displayTunes(downloadedTunes, null);
+                            }
                         }
                     });
-                    if (manifestExtension.isPresent()) {
-                        TuneManifestHelper.downloadAllTunes(tunesManifestUrl, manifestExtension.get(), hardware,
-                            () -> loadSequence == tuneLoadSequence.get(), callback);
-                    } else {
-                        TuneManifestHelper.downloadAllTunes(tunesManifestUrl, callback);
-                    }
+                    tuneManifestDownloader.download(tunesManifestUrl, manifestExtension, hardware,
+                        () -> loadSequence == tuneLoadSequence.get(), callback);
                 } catch (IOException | ParseException | RuntimeException e) {
                     if (loadSequence != tuneLoadSequence.get()) {
                         return;
@@ -407,9 +434,61 @@ public class TuneManagementTab {
     }
 
     public void onHardwareUpdated(AvailableHardware hardware) {
-        if (manifestExtension.isPresent() && tunesManifestUrl != null) {
+        if (!manifestExtension.isPresent() || tunesManifestUrl == null) {
+            return;
+        }
+        lastTuneHardware = hardware;
+        if (allTunes != null) {
+            selectTunesForHardware(hardware);
+        } else if (!tuneSnapshotRequested) {
+            // A failed snapshot is retried when the tab is reopened, not on every scan.
             loadTunes(tunesManifestUrl, hardware);
         }
+    }
+
+    private void selectTunesForHardware(AvailableHardware hardware) {
+        try {
+            TuneManifestExtension extension = manifestExtension.get();
+            String warning = extension.getSelectionWarning(hardware);
+            List<TuneModel> selectedTunes = new ArrayList<>();
+            for (TuneModel tune : allTunes) {
+                if (extension.includeTune(tune, hardware)) {
+                    selectedTunes.add(tune);
+                }
+            }
+            if (selectedTunes.equals(tunes) && !tuneSelectionFailed) {
+                status.setText(warning == null ? selectedTunes.size() + " tunes downloaded!" : warning);
+            } else {
+                displayTunes(selectedTunes, warning);
+            }
+            tuneSelectionFailed = false;
+        } catch (RuntimeException e) {
+            tuneSelectionFailed = true;
+            log.error("Failed to select tunes for available hardware", e);
+            showManifestError(e, null);
+        }
+    }
+
+    JTable getTableForUnitTest() {
+        return table;
+    }
+
+    private static void downloadTunes(String baseUrl, Optional<TuneManifestExtension> extension,
+                                      AvailableHardware hardware, BooleanSupplier shouldContinue,
+                                      TuneManifestHelper.Callback callback) throws IOException, ParseException {
+        if (extension.isPresent()) {
+            TuneManifestHelper.downloadAllTunesForSelectionSnapshot(
+                baseUrl, extension.get(), shouldContinue, callback);
+        } else {
+            TuneManifestHelper.downloadAllTunes(baseUrl, callback);
+        }
+    }
+
+    @FunctionalInterface
+    interface TuneManifestDownloader {
+        void download(String baseUrl, Optional<TuneManifestExtension> extension, AvailableHardware hardware,
+                      BooleanSupplier shouldContinue, TuneManifestHelper.Callback callback)
+            throws IOException, ParseException;
     }
 
     public static String getTunesManifestUrl() {
@@ -494,7 +573,7 @@ public class TuneManagementTab {
         public boolean isCellEditable(int row, int column) {
             if (row == 0)
                 return false;
-            return column == BUTTON_COLUMN;
+            return column == BUTTON_COLUMN && !tunes.get(row - 1).isError();
         }
 
         @Override

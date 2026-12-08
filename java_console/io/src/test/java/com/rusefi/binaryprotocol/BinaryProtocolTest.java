@@ -5,9 +5,12 @@ import com.opensr5.ini.IniFileMetaInfo;
 import com.opensr5.ini.IniFileModelMocks;
 import com.opensr5.ConfigurationImageMeta;
 import com.opensr5.ini.field.IniField;
+import com.opensr5.ini.field.EnumIniField;
+import com.opensr5.ini.field.ArrayIniField;
 import com.opensr5.io.DataListener;
 import com.rusefi.Timeouts;
 import com.rusefi.config.generated.Integration;
+import com.rusefi.config.FieldType;
 import com.rusefi.core.OutputChannelDemand;
 import com.rusefi.core.OutputChannelSnapshot;
 import com.rusefi.core.SensorCentral;
@@ -17,6 +20,7 @@ import com.rusefi.io.LinkManager;
 import com.rusefi.io.OwnerMutationGate;
 import com.rusefi.io.serial.AbstractIoStream;
 import com.rusefi.io.tcp.TcpIoStream;
+import com.rusefi.io.can.PCanIoStream;
 import com.rusefi.core.SignatureHelper;
 import org.junit.jupiter.api.Test;
 
@@ -30,9 +34,11 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.ArrayDeque;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -47,6 +53,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -792,6 +799,167 @@ public class BinaryProtocolTest {
     }
 
     @Test
+    void ordinaryOutputPlanCacheUsesIniIdentityAndCompleteDemand() {
+        try (LinkManager link = new LinkManager(); TestStream stream = new TestStream()) {
+            BinaryProtocol protocol = new BinaryProtocol(link, stream);
+            IniFileModel firstIni = IniFileModelMocks.empty();
+            IniFileModel secondIni = IniFileModelMocks.empty();
+            IniFileMetaInfo meta = mock(IniFileMetaInfo.class);
+            doReturn(meta).when(firstIni).getMetaInfo();
+            doReturn(meta).when(secondIni).getMetaInfo();
+            doReturn(2).when(meta).getOchBlockSize();
+            protocol.setIniFileForUnitTest(firstIni);
+
+            OutputChannelDemand a = OutputChannelDemand.selective(Set.of("a"), 7);
+            OutputChannelDemand b = OutputChannelDemand.selective(Set.of("b"), 7);
+            OutputChannelPollPlan first = protocol.getOutputChannelPollPlanForTests(a);
+            assertSame(first, protocol.getOutputChannelPollPlanForTests(a));
+            assertNotSame(first, protocol.getOutputChannelPollPlanForTests(b));
+            assertNotSame(first, protocol.getOutputChannelPollPlanForTests(OutputChannelDemand.full(7)));
+            assertNotSame(first, protocol.getOutputChannelPollPlanForTests(
+                OutputChannelDemand.selective(Set.of("a"), 8)), "lease/demand generation changes invalidate the plan");
+
+            protocol.setIniFileForUnitTest(secondIni);
+            assertNotSame(first, protocol.getOutputChannelPollPlanForTests(a),
+                "a new INI identity represents a new output layout");
+        }
+    }
+
+    @Test
+    void packedOverrunWaitsForCompletionThenStartsNextPollWithoutAnotherTick() throws Exception {
+        try (LinkManager link = new LinkManager().setNeedPullData(true); TestStream stream = new TestStream()) {
+            BinaryProtocol protocol = spy(new BinaryProtocol(link, stream));
+            protocol.setOutputPollPeriodForUnitTest(150);
+            CountDownLatch firstStarted = new CountDownLatch(1);
+            CountDownLatch releaseFirst = new CountDownLatch(1);
+            CountDownLatch secondStarted = new CountDownLatch(1);
+            AtomicInteger polls = new AtomicInteger();
+            doAnswer(invocation -> {
+                if (polls.incrementAndGet() == 1) {
+                    protocol.markOutputPollPacked();
+                    firstStarted.countDown();
+                    releaseFirst.await();
+                } else {
+                    secondStarted.countDown();
+                }
+                return null;
+            }).when(protocol).pollOutputsAndText(any(DataListener.class));
+
+            Thread scheduler = protocol.startPullThread(mock(DataListener.class));
+            try {
+                assertTrue(firstStarted.await(2, TimeUnit.SECONDS));
+                assertFalse(releaseFirst.await(200, TimeUnit.MILLISECONDS), "the first packed poll stays in flight past its deadline");
+                releaseFirst.countDown();
+                assertTrue(secondStarted.await(100, TimeUnit.MILLISECONDS),
+                    "an overrun is followed immediately after completion, with no extra timer tick");
+            } finally {
+                stream.close();
+                releaseFirst.countDown();
+                scheduler.join(2000);
+            }
+            assertFalse(scheduler.isAlive(), "stream close stops the scheduler");
+        }
+    }
+
+    @Test
+    void packedDeadlineStartsAtExecutorStartRatherThanSubmission() throws Exception {
+        try (LinkManager link = new LinkManager().setNeedPullData(true); TestStream stream = new TestStream()) {
+            CountDownLatch workerBlocked = new CountDownLatch(1);
+            CountDownLatch releaseWorker = new CountDownLatch(1);
+            link.submit(() -> {
+                workerBlocked.countDown();
+                try {
+                    releaseWorker.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            assertTrue(workerBlocked.await(2, TimeUnit.SECONDS));
+
+            BinaryProtocol protocol = spy(new BinaryProtocol(link, stream));
+            protocol.setOutputPollPeriodForUnitTest(150);
+            CountDownLatch firstStarted = new CountDownLatch(1);
+            CountDownLatch secondStarted = new CountDownLatch(1);
+            AtomicInteger polls = new AtomicInteger();
+            doAnswer(invocation -> {
+                if (polls.incrementAndGet() == 1) {
+                    protocol.markOutputPollPacked();
+                    firstStarted.countDown();
+                } else {
+                    secondStarted.countDown();
+                }
+                return null;
+            }).when(protocol).pollOutputsAndText(any(DataListener.class));
+
+            Thread scheduler = protocol.startPullThread(mock(DataListener.class));
+            try {
+                long queueDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                while (link.COMMUNICATION_QUEUE.isEmpty() && System.nanoTime() < queueDeadline) {
+                    Thread.yield();
+                }
+                assertFalse(link.COMMUNICATION_QUEUE.isEmpty(), "the poll is queued behind the active worker");
+                assertFalse(releaseWorker.await(200, TimeUnit.MILLISECONDS),
+                    "the communication executor delays the submitted poll past its nominal interval");
+                releaseWorker.countDown();
+                assertTrue(firstStarted.await(2, TimeUnit.SECONDS));
+                assertFalse(secondStarted.await(50, TimeUnit.MILLISECONDS),
+                    "time spent queued does not count against the start-to-start interval");
+                assertTrue(secondStarted.await(1, TimeUnit.SECONDS));
+            } finally {
+                releaseWorker.countDown();
+                stream.close();
+                scheduler.join(2000);
+            }
+            assertFalse(scheduler.isAlive());
+        }
+    }
+
+    @Test
+    void queuedEditRunsBeforeTheNextPollAndCloseCancelsPendingWork() throws Exception {
+        try (LinkManager link = new LinkManager().setNeedPullData(true); TestStream stream = new TestStream()) {
+            CountDownLatch workerBlocked = new CountDownLatch(1);
+            CountDownLatch releaseWorker = new CountDownLatch(1);
+            CountDownLatch editRan = new CountDownLatch(1);
+            link.submit(() -> {
+                workerBlocked.countDown();
+                try {
+                    releaseWorker.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            assertTrue(workerBlocked.await(2, TimeUnit.SECONDS));
+            link.submit(editRan::countDown);
+
+            BinaryProtocol protocol = spy(new BinaryProtocol(link, stream));
+            protocol.setOutputPollPeriodForUnitTest(10);
+            CountDownLatch pollStarted = new CountDownLatch(1);
+            CountDownLatch releasePoll = new CountDownLatch(1);
+            doAnswer(invocation -> {
+                pollStarted.countDown();
+                protocol.markOutputPollPacked();
+                releasePoll.await();
+                return null;
+            }).when(protocol).pollOutputsAndText(any(DataListener.class));
+
+            Thread scheduler = protocol.startPullThread(mock(DataListener.class));
+            try {
+                assertFalse(pollStarted.await(50, TimeUnit.MILLISECONDS),
+                    "queued communication work delays output polling");
+                releaseWorker.countDown();
+                assertTrue(editRan.await(2, TimeUnit.SECONDS));
+                assertTrue(pollStarted.await(2, TimeUnit.SECONDS));
+            } finally {
+                releaseWorker.countDown();
+                stream.close();
+                scheduler.join(2000);
+                releasePoll.countDown();
+            }
+            assertFalse(scheduler.isAlive(), "closing the stream cancels the scheduler wait");
+        }
+    }
+
+    @Test
     void remoteBatchLetsTheActiveReadFinishBeforeReportingDeadline() {
         try (LinkManager link = new LinkManager(); TestStream stream = new TestStream()) {
             IniFileModel ini = IniFileModelMocks.empty();
@@ -886,14 +1054,19 @@ public class BinaryProtocolTest {
             doReturn(1024).when(ini).getBlockingFactor();
             IniField first = new com.opensr5.ini.field.ScalarIniField("first", 2, "", com.rusefi.config.FieldType.UINT16, 1, "0", 0);
             IniField last = new com.opensr5.ini.field.ScalarIniField("last", 80, "", com.rusefi.config.FieldType.UINT8, 1, "0", 0);
-            doReturn(java.util.Map.of("first", first, "last", last)).when(ini).getAllOutputChannels();
+            EnumIniField freshScatter = new EnumIniField("supportsFreshScatter", 0, FieldType.INT,
+                new EnumIniField.EnumKeyValueMap(Collections.emptyMap()), 31, 0);
+            doReturn(java.util.Map.of("first", first, "last", last, "supportsFreshScatter", freshScatter))
+                .when(ini).getAllOutputChannels();
             protocol.setIniFileForUnitTest(ini);
             doReturn(true).when(protocol).supportsScatter();
             doReturn(false).when(protocol).isSinglePageController();
 
             List<byte[]> tables = new ArrayList<>();
+            List<String> scatterCommands = new ArrayList<>();
             doAnswer(call -> {
                 tables.add(call.getArgument(1));
+                scatterCommands.add("write-table");
                 return new byte[]{0};
             }).when(protocol).executeCommand(eq(Integration.TS_CHUNK_WRITE_COMMAND), any(byte[].class), anyString());
             doReturn(new byte[]{0, 0x12, 0x34, 0x56}, new byte[]{0, 0x12, 0x34, 0x57},
@@ -903,12 +1076,19 @@ public class BinaryProtocolTest {
                     .when(protocol).executeCommand(eq(Integration.TS_GET_SCATTERED_GET_COMMAND), anyString());
             AtomicInteger rangeReads = new AtomicInteger();
             doAnswer(call -> {
-                rangeReads.incrementAndGet();
+                if (rangeReads.incrementAndGet() == 1) {
+                    scatterCommands.add("read-capability");
+                    return new byte[]{0, (byte) 0x80, 0, 0, 0};
+                }
                 return new byte[]{0, 42};
             }).when(protocol).executeCommand(eq(Integration.TS_OUTPUT_COMMAND), any(byte[].class), anyString());
 
             OutputChannelDemand both = OutputChannelDemand.selective(java.util.Set.of("first", "last"), 1);
-            assertTrue(protocol.requestOutputChannels(both));
+            assertEquals(Timeouts.FULL_OUTPUT_CHANNEL_PULL_PERIOD, protocol.getOutputPollPeriodMillis());
+            boolean firstPollSucceeded = protocol.requestOutputChannels(both);
+            assertTrue(firstPollSucceeded, "range reads=" + rangeReads.get() + ", scatter tables=" + tables.size());
+            assertEquals(Timeouts.SCATTER_OUTPUT_CHANNEL_PULL_PERIOD, protocol.getOutputPollPeriodMillis());
+            assertTrue(scatterCommands.indexOf("read-capability") < scatterCommands.indexOf("write-table"));
             assertTrue(protocol.requestOutputChannels(both));
             assertEquals(1, tables.size());
             byte[] expected = new byte[262];
@@ -930,10 +1110,12 @@ public class BinaryProtocolTest {
             assertArrayEquals(expected, tables.get(1));
             assertFalse(SensorCentral.getInstance().getCurrentSnapshot().isRangeValid(2, 1));
             assertTrue(protocol.requestOutputChannels(small)); // Empty table after ECU reset
+            assertEquals(Timeouts.OUTPUT_CHANNEL_PULL_PERIOD, protocol.getOutputPollPeriodMillis());
             assertEquals(42, SensorCentral.getInstance().getCurrentSnapshot().getResponse()[81]);
             clock.addAndGet(1001);
             assertTrue(protocol.requestOutputChannels(small));
             assertEquals(0x79, SensorCentral.getInstance().getCurrentSnapshot().getResponse()[81]);
+            assertEquals(Timeouts.SCATTER_OUTPUT_CHANNEL_PULL_PERIOD, protocol.getOutputPollPeriodMillis());
             assertArrayEquals(expected, tables.get(2));
             assertTrue(protocol.requestOutputChannels(small)); // Flash-busy
             assertTrue(protocol.requestOutputChannels(small)); // Backoff
@@ -942,9 +1124,183 @@ public class BinaryProtocolTest {
             assertTrue(protocol.requestOutputChannels(small)); // Unsupported
             clock.addAndGet(1001);
             assertTrue(protocol.requestOutputChannels(small)); // Range reads for the rest of the session
+            assertEquals(Timeouts.OUTPUT_CHANNEL_PULL_PERIOD, protocol.getOutputPollPeriodMillis());
             assertEquals(4, tables.size());
-            assertEquals(5, rangeReads.get());
+            assertEquals(6, rangeReads.get());
         } finally {
+            link.COMMUNICATION_EXECUTOR.shutdownNow();
+        }
+    }
+
+    @Test
+    public void freshScatterBit31UsesIniByteOrder() {
+        EnumIniField freshScatter = new EnumIniField("supportsFreshScatter", 0, FieldType.INT,
+            new EnumIniField.EnumKeyValueMap(Collections.emptyMap()), 31, 0);
+
+        for (ByteOrder order : new ByteOrder[]{ByteOrder.LITTLE_ENDIAN, ByteOrder.BIG_ENDIAN}) {
+            byte[] outputs = ByteBuffer.allocate(Integer.BYTES).order(order).putInt(Integer.MIN_VALUE).array();
+            assertTrue(BinaryProtocol.isFreshScatterEnabled(outputs, freshScatter, order));
+            assertFalse(BinaryProtocol.isFreshScatterEnabled(new byte[Integer.BYTES], freshScatter, order));
+        }
+    }
+
+    @Test
+    public void missingInvalidAndClearFreshScatterMetadataNeverWritesScatterTable() throws Exception {
+        for (IniField capability : new IniField[]{
+                null,
+                new EnumIniField("supportsFreshScatter", 0, FieldType.INT,
+                    new EnumIniField.EnumKeyValueMap(Collections.emptyMap()), 30, 1),
+                new EnumIniField("supportsFreshScatter", 0, FieldType.INT,
+                    new EnumIniField.EnumKeyValueMap(Collections.emptyMap()), 31, 0)}) {
+            try (ScatterHarness harness = new ScatterHarness(new TestStream(), "live", true, capability)) {
+                if (capability instanceof EnumIniField && ((EnumIniField) capability).getBitSize0() == 0) {
+                    harness.capabilityReplies.add(new byte[]{0, 0, 0, 0, 0});
+                }
+
+                assertTrue(harness.poll());
+                assertEquals(capability instanceof EnumIniField
+                    && ((EnumIniField) capability).getBitSize0() == 0 ? 1 : 0, harness.capabilityReads());
+                assertEquals(0, harness.tableWrites);
+                assertEquals(0, harness.scatterReads);
+            }
+        }
+    }
+
+    @Test
+    public void invalidCapabilityProbeRetriesAndRecoversOnNextPoll() throws Exception {
+        try (ScatterHarness harness = new ScatterHarness(new TestStream(), "live", true)) {
+            harness.capabilityReplies.add(new byte[]{0}); // Malformed output response.
+            harness.capabilityReplies.add(new byte[]{0, (byte) 0x80, 0, 0, 0});
+
+            assertTrue(harness.poll());
+            assertEquals(0, harness.tableWrites);
+            assertEquals(0, harness.scatterReads);
+
+            assertTrue(harness.poll());
+            assertEquals(2, harness.capabilityReads());
+            assertEquals(1, harness.tableWrites);
+            assertEquals(1, harness.scatterReads);
+        }
+    }
+
+    @Test
+    public void invalidCapabilityProbeStopsAfterThreeAttempts() throws Exception {
+        try (ScatterHarness harness = new ScatterHarness(new TestStream(), "live", true)) {
+            harness.capabilityReplies.add(new byte[]{0});
+            harness.capabilityReplies.add(new byte[]{0});
+            harness.capabilityReplies.add(new byte[]{0});
+
+            for (int i = 0; i < 4; i++) {
+                assertTrue(harness.poll());
+            }
+
+            assertEquals(3, harness.capabilityReads());
+            assertEquals(0, harness.tableWrites);
+            assertEquals(0, harness.scatterReads);
+        }
+    }
+
+    @Test
+    public void mismatchedIniSignatureAndNonCanStreamNeverProbeOrWrite() throws Exception {
+        try (ScatterHarness mismatched = new ScatterHarness(mock(PCanIoStream.class), "stale", false);
+             ScatterHarness nonCan = new ScatterHarness(new TestStream(), "live", false)) {
+            assertTrue(mismatched.poll());
+            assertTrue(nonCan.poll());
+
+            assertEquals(0, mismatched.capabilityReads());
+            assertEquals(0, mismatched.tableWrites);
+            assertEquals(0, mismatched.scatterReads);
+            assertEquals(0, nonCan.capabilityReads());
+            assertEquals(0, nonCan.tableWrites);
+            assertEquals(0, nonCan.scatterReads);
+        }
+    }
+
+    private static final class ScatterHarness implements AutoCloseable {
+        private static final int OUTPUT_SIZE = 128;
+        private final LinkManager link = new LinkManager();
+        private final IoStream stream;
+        private final BinaryProtocol protocol;
+        private final List<byte[]> capabilityReplies = new ArrayList<>();
+        private int tableWrites;
+        private int scatterReads;
+        private int capabilityReadCount;
+
+        private ScatterHarness(IoStream stream, String iniSignature, boolean forceScatterGuard) {
+            this(stream, iniSignature, forceScatterGuard,
+                new EnumIniField("supportsFreshScatter", 0, FieldType.INT,
+                    new EnumIniField.EnumKeyValueMap(Collections.emptyMap()), 31, 0));
+        }
+
+        private ScatterHarness(IoStream stream, String iniSignature, boolean forceScatterGuard,
+                               IniField capability) {
+            this.stream = stream;
+            protocol = spy(new BinaryProtocol(link, stream, null, () -> 1000));
+            IniFileModel ini = IniFileModelMocks.empty();
+            IniFileMetaInfo meta = mock(IniFileMetaInfo.class);
+            doReturn(meta).when(ini).getMetaInfo();
+            doReturn(ByteOrder.BIG_ENDIAN).when(meta).getByteOrder();
+            doReturn(OUTPUT_SIZE).when(meta).getOchBlockSize();
+            doReturn("R").when(meta).getPageReadCommand(0);
+            doReturn(1024).when(ini).getBlockingFactor();
+            doReturn(iniSignature).when(ini).getSignature();
+
+            IniField watched = new com.opensr5.ini.field.ScalarIniField(
+                "watched", 10, "", FieldType.UINT8, 1, "0", 0);
+            Map<String, IniField> outputChannels = capability == null
+                ? java.util.Map.of("watched", watched)
+                : java.util.Map.of("watched", watched, "supportsFreshScatter", capability);
+            doReturn(outputChannels).when(ini).getAllOutputChannels();
+            ArrayIniField scatterOffsets = new ArrayIniField("highSpeedOffsets", 0, FieldType.UINT16,
+                1, Integration.TS_SCATTER_OFFSETS_COUNT, "", 1, "0", "65535", "0");
+            scatterOffsets.setPageIndex(0x0100);
+            doReturn(Optional.of(scatterOffsets)).when(ini).findIniField("highSpeedOffsets");
+            protocol.signature = "live";
+            protocol.setIniFileForUnitTest(ini);
+            doReturn(false).when(protocol).isSinglePageController();
+            if (forceScatterGuard) {
+                doReturn(true).when(protocol).supportsScatter();
+            }
+
+            doAnswer(call -> {
+                tableWrites++;
+                return new byte[]{0};
+            }).when(protocol).executeCommand(eq(Integration.TS_CHUNK_WRITE_COMMAND), any(byte[].class), anyString());
+            doAnswer(call -> {
+                scatterReads++;
+                return new byte[]{0, 42};
+            }).when(protocol).executeCommand(eq(Integration.TS_GET_SCATTERED_GET_COMMAND), anyString());
+            doAnswer(call -> {
+                byte[] request = call.getArgument(1);
+                int size = ByteBuffer.wrap(request).order(ByteOrder.BIG_ENDIAN).getShort(2) & 0xFFFF;
+                if (size == Integer.BYTES) {
+                    capabilityReadCount++;
+                    return capabilityReplies.isEmpty()
+                        ? new byte[]{0, (byte) 0x80, 0, 0, 0}
+                        : capabilityReplies.remove(0);
+                }
+                byte[] response = new byte[size + 1];
+                response[0] = 0;
+                java.util.Arrays.fill(response, 1, response.length, (byte) 42);
+                return response;
+            }).when(protocol).executeCommand(eq(Integration.TS_OUTPUT_COMMAND), any(byte[].class), anyString());
+        }
+
+        private int capabilityReads() {
+            return capabilityReadCount;
+        }
+
+        private boolean poll() {
+            return protocol.requestOutputChannels(OutputChannelDemand.selective(Collections.singleton("watched"), 1));
+        }
+
+        @Override
+        public void close() {
+            try {
+                stream.close();
+            } catch (Exception ignored) {
+                // Test stream cleanup only.
+            }
             link.COMMUNICATION_EXECUTOR.shutdownNow();
         }
     }

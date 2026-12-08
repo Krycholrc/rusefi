@@ -5,6 +5,7 @@ import com.devexperts.logging.Logging;
 import com.formdev.flatlaf.FlatClientProperties;
 import com.opensr5.ConfigurationImage;
 import com.opensr5.ini.IniFileModel;
+import com.rusefi.ui.basic.EcuFirmwareTab;
 import com.rusefi.autodetect.PortDetector;
 import com.rusefi.autoupdate.Autoupdate;
 import com.rusefi.binaryprotocol.BinaryProtocol;
@@ -504,6 +505,7 @@ public class ConsoleUI {
         ToolTabs toolTabs = new ToolTabs(tabbedPane);
         // before the Gauges and Tuning tabs build their indicator strips
         uiContext.indicatorStripSettings.bind(getConfig().getRoot().getChild(IndicatorStripSettings.NODE));
+        uiContext.viewSettings.bind(getConfig().getRoot().getChild(ViewSettings.NODE));
         if (isOffline || !linkManager.isLogViewer()) {
             gaugesPanel = new GaugesPanel(uiContext, getConfig().getRoot().getChild("gauges"));
             gaugesTab = gaugesPanel.getContent();
@@ -657,9 +659,12 @@ console live data tab is broken #8402
                         tp.requestExit(mainFrame, exit,
                             deviceSessionManager.getState() == SessionState.FLASHING));
                 mainFrame.setTuneActions(tp.getLoadTuneAction(), tp.getSaveTuneAction(), tp.getSaveTuneAsAction());
+                mainFrame.setEditActions(tp.createUndoMenuAction(), tp.createRedoMenuAction());
                 mainFrame.setRestorePointActions(tp.getCreateRestorePointAction(), tp.getRestorePointsAction());
                 if (gaugesPanel != null) {
-                    gaugesPanel.setTuneControls(tp.createMirrorTuneControls());
+                    // [tag:tune_undo_keys] while gauges are arranged, Ctrl+Z belongs to the layout
+                    GaugesPanel gauges = gaugesPanel;
+                    gaugesPanel.setTuneControls(tp.createMirrorTuneControls(() -> !gauges.isArrangingGauges()));
                 }
                 if (UiProperties.isPinoutEnabled()) {
                     tp.setNavigateToPinout(new PinoutLink() {
@@ -765,16 +770,17 @@ console live data tab is broken #8402
                     uiContext, connectivityContext, deviceSessionManager, tabbedPane.tabbedPane,
                     consoleJobExecutor, deviceStatusPanel,
                     showFullScreenPanel, closeFullScreenPanel);
-                tabbedPane.addTab("Device", devicePane.getContent());
+                tabbedPane.addTab(EcuFirmwareTab.TITLE, devicePane.getContent());
+                mainFrame.setCheckedFirmwareListener(devicePane::setCheckedFirmware);
                 if (devicePane.getContent() instanceof JComponent) {
                     installTextZoom((JComponent) devicePane.getContent(), "device", deviceStatusPanel.getLogTextArea());
                 }
                 mainFrame.setUpdateEcuAction(() -> {
-                    tabbedPane.selectTab("Device");
+                    tabbedPane.selectTab(EcuFirmwareTab.TITLE);
                     devicePane.triggerAutoUpdate();
                 });
                 mainFrame.setRemoteFirmwareUpdateAction((ecu, progress) -> {
-                    tabbedPane.selectTab("Device");
+                    tabbedPane.selectTab(EcuFirmwareTab.TITLE);
                     return devicePane.startRemoteFirmwareUpdate(ecu, progress);
                 });
             }

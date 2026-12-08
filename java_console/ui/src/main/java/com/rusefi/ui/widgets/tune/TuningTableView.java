@@ -85,6 +85,12 @@ public class TuningTableView {
             // Cells as tiles: no grid lines, the table background shows in the gaps.
             setShowGrid(false);
             setIntercellSpacing(new Dimension(CELL_GAP, CELL_GAP));
+            // [tag:page_fills_window] once rows are stretched the look and feel no longer sets the
+            // row height, so the natural one comes from a table it still sizes
+            naturalRowHeight = new JTable().getRowHeight();
+            if (tableScrollPane != null) {
+                SwingUtilities.invokeLater(TuningTableView.this::fitRowHeight);
+            }
         }
 
         @Override
@@ -109,9 +115,17 @@ public class TuningTableView {
         public Dimension getPreferredScrollableViewportSize() {
             // [tag:table_window_fit] As tall as the rows: JTable asks for 400 px whatever its row
             // count, which left an empty band inside the grid's frame once windows fit their content.
-            return new Dimension(super.getPreferredScrollableViewportSize().width, getRowCount() * getRowHeight());
+            // [tag:page_fills_window] Natural rows: stretched ones would keep a shrinking window tall.
+            return new Dimension(super.getPreferredScrollableViewportSize().width, getRowCount() * naturalRowHeight);
         }
     };
+    /** Row height the look and feel gives; rows stretch from it in a tall window. */
+    private int naturalRowHeight;
+    /** [tag:page_fills_window] Stretched rows grow at most this many times their natural height. */
+    static final int MAX_ROW_STRETCH = 3;
+    /** Whether rows share a tall grid's height; one choice for every table, beside the preview's. */
+    static final String STRETCH_ROWS_PROPERTY = "stretch_rows";
+    private boolean stretchRows;
     /** Gap between cells, where the table background shows. */
     private static final int CELL_GAP = 2;
     /** Space around a cell's text, so values do not touch the grid lines. */
@@ -155,6 +169,7 @@ public class TuningTableView {
     };
     private final JPanel content = new JPanel();
     private final String title;
+    private final JLabel titleLabel;
     private double minValue = Double.MAX_VALUE;
     private double maxValue = -Double.MAX_VALUE;
     private ConfigurationImage imageTarget;
@@ -213,6 +228,7 @@ public class TuningTableView {
 
     public TuningTableView(String title, boolean viewMode, Node orientationConfig) {
         this.title = title;
+        this.titleLabel = new JLabel(title);
         this.viewMode = viewMode;
         this.orientationConfig = orientationConfig;
         table.setTableHeader(new JTableHeader(table.getColumnModel()) {
@@ -277,6 +293,14 @@ public class TuningTableView {
         });
 
         table.addMouseListener(new TableMouse());
+
+        stretchRows = orientationConfig.getBoolProperty(STRETCH_ROWS_PROPERTY, true);
+        tableScrollPane.getViewport().addComponentListener(new ComponentAdapter() {
+            @Override
+            public void componentResized(ComponentEvent e) {
+                fitRowHeight();
+            }
+        });
 
         mini3DView.setPreferredSize(new Dimension(320, 160));
         mini3DView.setToolTipText("3D preview - drag to rotate; click 3D above for a larger view");
@@ -348,10 +372,16 @@ public class TuningTableView {
         editControls.add(rebinButton);
 
         // Wraps onto further lines in a narrow window rather than squeezing or cutting off controls.
-        JPanel topPanel = new JPanel(new WrapLayout(FlowLayout.LEFT, JoinedButtons.ROW_GAP, 4));
+        JPanel topPanel = new JPanel(new WrapLayout(FlowLayout.LEFT, JoinedButtons.ROW_GAP, 4)) {
+            @Override
+            public Dimension getMaximumSize() {
+                // [tag:page_fills_window] a tall window's spare height goes to the grid, not between the buttons
+                return new Dimension(super.getMaximumSize().width, getPreferredSize().height);
+            }
+        };
         topPanel.setAlignmentX(Component.LEFT_ALIGNMENT);
         topPanel.setBorder(BorderFactory.createEmptyBorder(0, 2, 0, 2));
-        topPanel.add(new JLabel(title));
+        topPanel.add(titleLabel);
         topPanel.add(viewSwitch);
         topPanel.add(unburnedCountLabel);
 
@@ -631,7 +661,35 @@ public class TuningTableView {
         addOrientationOption(menu, "Flip X/Y axes", "flip_xy", flipAxes);
         addOrientationOption(menu, "Invert X axis", "invert_x", invertX);
         addOrientationOption(menu, "Invert Y axis", "invert_y", invertY);
+        menu.addSeparator();
+        JCheckBoxMenuItem stretch = new JCheckBoxMenuItem("Stretch rows to fill the window", stretchRows);
+        stretch.setToolTipText("Taller cells when the window has room; applies to every table");
+        stretch.addActionListener(event -> setStretchRows(stretch.isSelected()));
+        menu.add(stretch);
         return menu;
+    }
+
+    void setStretchRows(boolean stretch) {
+        stretchRows = stretch;
+        orientationConfig.setBoolProperty(STRETCH_ROWS_PROPERTY, stretch);
+        fitRowHeight();
+    }
+
+    /**
+     * [tag:page_fills_window] Rows share the grid's height when the window has more room than
+     * they need, up to {@link #MAX_ROW_STRETCH} times their natural height. The 3D preview, when
+     * shown, takes that room instead.
+     */
+    void fitRowHeight() {
+        int rows = table.getRowCount();
+        int height = naturalRowHeight;
+        if (stretchRows && rows > 0 && !mini3DView.isVisible()) {
+            int available = tableScrollPane.getViewport().getHeight();
+            height = Math.max(naturalRowHeight, Math.min(MAX_ROW_STRETCH * naturalRowHeight, available / rows));
+        }
+        if (height > 0 && table.getRowHeight() != height) {
+            table.setRowHeight(height);
+        }
     }
 
     /**
@@ -665,7 +723,7 @@ public class TuningTableView {
     private void updatePreviewVisibility() {
         // Keep the grid usable in small dialogs. Large tables can scroll above the preview.
         Insets border = tableScrollPane.getInsets();
-        int gridHeight = Math.min(320, table.getRowCount() * table.getRowHeight())
+        int gridHeight = Math.min(320, table.getRowCount() * naturalRowHeight)
             + table.getTableHeader().getPreferredSize().height + border.top + border.bottom
             + (table.getScrollableTracksViewportWidth() ? 0
                 : tableScrollPane.getHorizontalScrollBar().getPreferredSize().height);
@@ -699,6 +757,7 @@ public class TuningTableView {
         if (mini3DView.isVisible() != visible) {
             mini3DView.setVisible(visible);
             sizeChanged = true;
+            fitRowHeight();
         }
         if (sizeChanged) {
             gridPanel.revalidate();
@@ -912,6 +971,11 @@ public class TuningTableView {
         };
         bindKey(table, JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT, "ESCAPE", "cancelValue", cancel);
         bindKey(field, JComponent.WHEN_FOCUSED, "ESCAPE", "cancelValue", cancel);
+        // [tag:tune_undo_keys] Ctrl+Z first drops the typed value; the next one undoes the tune
+        TuningToolbarWidget.bindUndoCancelsEntry(table, JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT,
+            table::isEditing, () -> cancel.actionPerformed(null));
+        TuningToolbarWidget.bindUndoCancelsEntry(field, JComponent.WHEN_FOCUSED,
+            table::isEditing, () -> cancel.actionPerformed(null));
         // Replaces JTable's own copy, which also copied the axis column and pasted nothing.
         Action copyCells = new AbstractAction() {
             @Override
@@ -1200,13 +1264,17 @@ public class TuningTableView {
                 }
             }
         });
-        bindKey(xAxisEditor, JComponent.WHEN_FOCUSED, "ESCAPE", "cancelAxis", new AbstractAction() {
+        Action cancelAxis = new AbstractAction() {
             @Override
             public void actionPerformed(ActionEvent e) {
                 finishXAxisEdit(false);
                 table.requestFocusInWindow();
             }
-        });
+        };
+        bindKey(xAxisEditor, JComponent.WHEN_FOCUSED, "ESCAPE", "cancelAxis", cancelAxis);
+        // [tag:tune_undo_keys]
+        TuningToolbarWidget.bindUndoCancelsEntry(xAxisEditor, JComponent.WHEN_FOCUSED,
+            () -> xAxisEditingColumn >= 0, () -> cancelAxis.actionPerformed(null));
         for (boolean backwards : new boolean[]{false, true}) {
             String key = backwards ? "shift TAB" : "TAB";
             bindKey(xAxisEditor, JComponent.WHEN_FOCUSED, key, key, new AbstractAction() {
@@ -2471,6 +2539,7 @@ public class TuningTableView {
         table.setModel(model);
         model.addTableModelListener(e -> fitColumnWidths());
         fitColumnWidths();
+        fitRowHeight();
         table.clearSelection();
         updateSurfaceSelection();
         updateSurfaces(dataValues, xBins, yBins);
@@ -2713,6 +2782,11 @@ public class TuningTableView {
             column[i] = values[i][0];
         }
         return column;
+    }
+
+    /** [tag:panel_header] Hides the title in the toolbar when the panel's header shows it. */
+    public void setTitleShown(boolean shown) {
+        titleLabel.setVisible(shown);
     }
 
     public JPanel getContent() {

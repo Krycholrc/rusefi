@@ -106,11 +106,15 @@ public class TuningTableViewTest {
             JTable table = findTable(view.getContent());
             assertNull(view.orientationMenuFor(1), "Only the top-left header opens orientation settings");
             JPopupMenu menu = view.orientationMenuFor(0);
-            assertEquals(3, menu.getComponentCount());
-            for (Component component : menu.getComponents()) {
-                assertInstanceOf(JCheckBoxMenuItem.class, component);
-                assertFalse(((JCheckBoxMenuItem) component).isSelected());
+            // three orientation options, then [tag:page_fills_window] the row stretch, which starts on
+            assertEquals(5, menu.getComponentCount());
+            for (int i = 0; i < 3; i++) {
+                assertInstanceOf(JCheckBoxMenuItem.class, menu.getComponent(i));
+                assertFalse(((JCheckBoxMenuItem) menu.getComponent(i)).isSelected());
             }
+            assertInstanceOf(JPopupMenu.Separator.class, menu.getComponent(3));
+            assertEquals("Stretch rows to fill the window", ((JCheckBoxMenuItem) menu.getComponent(4)).getText());
+            assertTrue(((JCheckBoxMenuItem) menu.getComponent(4)).isSelected());
             assertEquals("Flip X/Y axes", ((JCheckBoxMenuItem) menu.getComponent(0)).getText());
             assertEquals("Invert X axis", ((JCheckBoxMenuItem) menu.getComponent(1)).getText());
             assertEquals("Invert Y axis", ((JCheckBoxMenuItem) menu.getComponent(2)).getText());
@@ -175,7 +179,9 @@ public class TuningTableViewTest {
             assertArrayEquals(new Object[]{"1100", "77", "11"}, tableRow(reopenedTable, 0));
             assertEquals("130", reopenedTable.getColumnName(1));
             for (Component component : reopened.orientationMenuFor(0).getComponents()) {
-                assertTrue(((JCheckBoxMenuItem) component).isSelected());
+                if (component instanceof JCheckBoxMenuItem) {
+                    assertTrue(((JCheckBoxMenuItem) component).isSelected());
+                }
             }
             when(ini.getTable("other")).thenReturn(definition);
             reopened.displayTable(ini, "other", timingImage, axisImage);
@@ -459,6 +465,45 @@ public class TuningTableViewTest {
             assertFalse(table.isEditing(), "A selection must not open a single-cell editor");
             assertArrayEquals(new byte[]{1, 2, 3, 4}, image.getContent());
         });
+    }
+
+    /** [tag:tune_undo_keys] Ctrl+Z in a cell being typed in drops the typing; otherwise the key is passed on. */
+    @Test
+    public void testUndoKeyCancelsTypedValue() throws Exception {
+        SwingUtilities.invokeAndWait(() -> {
+            ConfigurationImage image = ConfigurationImageTestHelper.newLittleEndian(4);
+            JTable table = findTable(editableView(false, image).getContent());
+            table.changeSelection(0, 1, false, false);
+            assertFalse(undoKeyEnabled(table, "ctrl Z"), "no typing: Ctrl+Z goes on to the tune's Undo");
+
+            pressKey(table, "typed 6");
+            assertTrue(table.isEditing());
+            JTextField editor = (JTextField) table.getEditorComponent();
+            assertTrue(undoKeyEnabled(editor, "ctrl Y"), "Ctrl+Y is kept from the tune's Redo while typing");
+            pressKey(editor, "ctrl Y");
+            assertTrue(table.isEditing(), "and does nothing");
+            assertEquals("6", editor.getText());
+            pressKey(editor, "ctrl Z");
+            assertFalse(table.isEditing(), "Ctrl+Z drops the typed value");
+            assertArrayEquals(new byte[]{1, 2, 3, 4}, image.getContent());
+
+            pressKey(table, "typed 7");
+            pressKey(table, "meta Z");
+            assertFalse(table.isEditing(), "so does Cmd+Z, also with focus left on the table");
+            assertArrayEquals(new byte[]{1, 2, 3, 4}, image.getContent());
+            assertFalse(undoKeyEnabled(table, "ctrl Z"));
+        });
+    }
+
+    /** Whether the component's own binding takes the key; Swing passes a disabled action's key on. */
+    private static boolean undoKeyEnabled(JComponent component, String key) {
+        KeyStroke stroke = KeyStroke.getKeyStroke(key);
+        Object name = component.getInputMap(JComponent.WHEN_FOCUSED).get(stroke);
+        if (name == null) {
+            name = component.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT).get(stroke);
+        }
+        Action action = name == null ? null : component.getActionMap().get(name);
+        return action != null && action.isEnabled();
     }
 
     @Test

@@ -37,6 +37,31 @@ public class TSProjectConsumerTest {
         ";comment2\n" +
         "end\n";
 
+    /**
+     * Live-data, board and shared declarations can contribute gauges to the same category:
+     * the generated INI declares that gaugeCategory once, at its first position.
+     */
+    @Test
+    public void liveDataAndTemplateGaugesShareOneCategory() throws IOException {
+        ReaderStateImpl state = new ReaderStateImpl();
+        state.getVariableRegistry().put("LIVE_DATA_GAUGES", "gaugeCategory = \"ECU Status\"\ncpuGauge = cpu");
+        String template = "[GaugeConfigurations]\n@@LIVE_DATA_GAUGES@@\ngaugeCategory = Trigger\nrpmGauge = rpm\n"
+            + "gaugeCategory = \"ECU Status\"\nuptimeGauge = seconds\n[FrontPage]\ngauge1 = rpmGauge\n";
+        String rendered = new TestTSProjectConsumer(state).getTsFileContent(
+            new ByteArrayInputStream(template.getBytes(StandardCharsets.UTF_8))).getPrefix();
+        assertEquals("[GaugeConfigurations]\ngaugeCategory = \"ECU Status\"\ncpuGauge = cpu\nuptimeGauge = seconds\n"
+            + "gaugeCategory = Trigger\nrpmGauge = rpm\n[FrontPage]\ngauge1 = rpmGauge\n", rendered);
+    }
+
+    /** Gauges under TunerStudio load-time directives stay where they are: moving one could change its condition. */
+    @Test
+    public void conditionalGaugeGroupsKeepTheirPlacement() throws IOException {
+        String template = "[GaugeConfigurations]\ngaugeCategory = Status\nuptimeGauge = seconds\n"
+            + "#if EXTENDED\ngaugeCategory = Status\ncpuGauge = cpu\n#endif\n";
+        assertEquals(template, new TestTSProjectConsumer(new ReaderStateImpl()).getTsFileContent(
+            new ByteArrayInputStream(template.getBytes(StandardCharsets.UTF_8))).getPrefix());
+    }
+
     @Test
     public void getTsCondition() {
         assertEquals("ts", TSProjectConsumer.getToken("\"HIP9011 Settings (knock sensor) (alpha version)\"  @@if_ts\r\n"));

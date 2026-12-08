@@ -13,6 +13,7 @@ import com.rusefi.maintenance.OfflineEditMigration;
 import com.rusefi.io.ConnectionStatusLogic;
 import com.rusefi.io.ConnectionStatusValue;
 import com.rusefi.core.preferences.storage.Node;
+import com.rusefi.ui.widgets.HoverCloseLayer;
 import com.rusefi.ui.widgets.TextGaugeStrip;
 import com.rusefi.ui.widgets.SegmentedControl;
 import com.rusefi.ui.widgets.StatusPanel;
@@ -92,6 +93,8 @@ public class TuningPane {
     private Runnable showTuningTab = () -> { };
     private SensorCentral.ResponseListenerToken eventTriggerToken;
     private IndicatorStrip indicatorStrip;
+    private final Runnable viewListener = this::applyGaugeStripView;
+    static final String HIDE_GAUGES_TOOLTIP = "Hide these live values (View > Tuning Gauges shows them again)";
     private ConnectionStatusLogic.Listener connectionStatusListener;
     private boolean active;
     private boolean destroyed;
@@ -192,6 +195,7 @@ public class TuningPane {
         // Text fields fire per-keystroke; the toolbar widget coalesces them into one undo point.
         // [tag:undo_boundary] one-shot table operations end the current undo step before and after
         workspace.setOnUndoBoundary(toolbar::flushBeforeNavigate);
+        workspace.setUndoKeys(toolbar::installUndoKeys);
         workspace.setOnConfigChange(image -> {
             if (!uiContext.getLinkManager().canEditRemoteTune() || toolbar.isReviewInProgress()) {
                 SwingUtilities.invokeLater(() -> {
@@ -374,9 +378,13 @@ public class TuningPane {
         northPanel.add(withHelpChoices(toolbar.getPanel(), config, workspace::rebuildViews));
         indicatorStrip = new IndicatorStrip(() -> uiContext.iniFileState.getIniFileModel(),
             uiContext.indicatorStripSettings);
-        northPanel.add(indicatorStrip.getContent());
+        northPanel.add(HoverCloseLayer.wrap(indicatorStrip.getContent(), IndicatorStrip.HIDE_TOOLTIP,
+            () -> uiContext.indicatorStripSettings.setStripVisible(false)));
         if (gaugeStrip != null) {
-            northPanel.add(gaugeStrip.getContent());
+            northPanel.add(HoverCloseLayer.wrap(gaugeStrip.getContent(), HIDE_GAUGES_TOOLTIP,
+                () -> uiContext.viewSettings.setShown(ViewSettings.Part.TUNING_GAUGES, false)));
+            uiContext.viewSettings.addListener(viewListener);
+            applyGaugeStripView();
         }
 
         tuningContent.add(northPanel, BorderLayout.NORTH);
@@ -470,14 +478,23 @@ public class TuningPane {
         return content;
     }
 
+    /** Shows the gauge row as View > Tuning Gauges says; a hidden row polls nothing. */
+    private void applyGaugeStripView() {
+        if (gaugeStrip == null || destroyed) {
+            return;
+        }
+        boolean shown = uiContext.viewSettings.isShown(ViewSettings.Part.TUNING_GAUGES);
+        gaugeStrip.getContent().setVisible(shown);
+        gaugeStrip.setActive(active && shown);
+        gaugeStrip.getContent().revalidate();
+    }
+
     public void setActive(boolean active) {
         if (destroyed) {
             return;
         }
         this.active = active;
-        if (gaugeStrip != null) {
-            gaugeStrip.setActive(active);
-        }
+        applyGaugeStripView();
         right.setActive(active);
         indicatorStrip.setActive(active);
         updateEventTriggerDemand();
@@ -495,6 +512,10 @@ public class TuningPane {
         return left.getUnburnedPageKeys();
     }
 
+    JComponent getGaugeStripContentForTests() {
+        return gaugeStrip == null ? null : gaugeStrip.getContent();
+    }
+
     boolean isMenuPageDisabledForTests(String subMenuKey) {
         return left.isPageDisabled(subMenuKey);
     }
@@ -506,6 +527,7 @@ public class TuningPane {
         destroyed = true;
         active = false;
         if (gaugeStrip != null) {
+            uiContext.viewSettings.removeListener(viewListener);
             gaugeStrip.destroy();
         }
         workspace.destroy();
@@ -669,6 +691,15 @@ public class TuningPane {
         return right;
     }
 
+    /** Edit › Undo / Redo of the main window ([tag:tune_undo_keys]). */
+    public Action createUndoMenuAction() {
+        return toolbar.createUndoMenuAction();
+    }
+
+    public Action createRedoMenuAction() {
+        return toolbar.createRedoMenuAction();
+    }
+
     public Action getLoadTuneAction() {
         return toolbar.getLoadTuneAction();
     }
@@ -733,13 +764,20 @@ public class TuningPane {
         return restorePointsWindow;
     }
 
+    void setFocusOwnerForTests(java.util.function.Supplier<java.awt.Component> focusOwner) {
+        toolbar.setFocusOwnerForTests(focusOwner);
+    }
+
     void setRestorePointStoreForTests(com.rusefi.util.RestorePointStore store) {
         toolbar.setRestorePointStoreForTests(store);
     }
 
-    /** Burn / Discard / Undo / Redo bound to this tune, for screens that open its settings windows. */
-    public JComponent createMirrorTuneControls() {
-        return toolbar.createMirrorControls();
+    /**
+     * Burn / Discard / Undo / Redo bound to this tune, for screens that open its settings windows; their
+     * undo keys work while {@code undoKeysActive} holds ([tag:tune_undo_keys]).
+     */
+    public JComponent createMirrorTuneControls(java.util.function.BooleanSupplier undoKeysActive) {
+        return toolbar.createMirrorControls(undoKeysActive);
     }
 
     public void setErrorHandler(Consumer<String> errorHandler) {

@@ -3,6 +3,8 @@ package com.rusefi.ui.console;
 import com.rusefi.ui.widgets.QuickAssist;
 import com.rusefi.ui.MessagesPane;
 import com.rusefi.ui.widgets.TuningIcons;
+import com.rusefi.ui.widgets.tune.IndicatorStripSettings;
+import com.rusefi.ui.ViewSettings;
 import com.devexperts.logging.Logging;
 import com.formdev.flatlaf.FlatClientProperties;
 import com.formdev.flatlaf.util.SystemInfo;
@@ -36,6 +38,9 @@ import com.rusefi.sensor_logs.LoggingProfiles;
 import com.rusefi.ui.basic.LoadTuneHelper;
 import com.rusefi.ui.basic.ApplicationUpdatePrompt;
 import com.rusefi.ui.basic.SoftwareUpdateCoordinator;
+import com.rusefi.ui.basic.TunerUpdateButton;
+import com.rusefi.ui.basic.TunerUpdateText;
+import com.rusefi.ui.basic.TunerUpdateWindow;
 import com.rusefi.ui.logview.LogViewerHost;
 import com.rusefi.ui.startup.StartupCard;
 import com.rusefi.io.UpdateOperationCallbacks.FirmwareProgress;
@@ -287,6 +292,9 @@ public class MainFrame {
 
     private JMenuItem loadTuneItem;
     private JMenuItem saveTuneItem;
+    /** [tag:tune_undo_keys] Edit › Undo / Redo; disabled until the Tuning pane supplies its actions. */
+    private final JMenuItem undoItem = new ShortcutShownMenuItem();
+    private final JMenuItem redoItem = new ShortcutShownMenuItem();
     private JMenuItem saveTuneAsItem;
     private JMenuItem createRestorePointItem;
     private JMenuItem restorePointsItem;
@@ -294,22 +302,24 @@ public class MainFrame {
     /**
      * user experience overview at Autoupdate.java
      */
-    private JMenuItem updateSoftwareItem;
+    private TunerUpdateButton tunerUpdateButton;
+    private boolean tunerActionsAllowed = true;
     private JMenuItem checkEcuUpdateItem;
     private JMenuItem updateEcuItem;
     private BinaryLoggingMenu binaryLoggingMenu;
+    static final String VIEW_INDICATORS = "Indicators";
+    static final String VIEW_TUNING_GAUGES = "Tuning Gauges";
     private JMenu toolsMenu;
     private final List<JMenuItem> toolTabItems = new ArrayList<>();
     private boolean toolTabsAllowed = true;
     private ShortcutsDialog shortcutsDialog;
     private TitleBarPanel titleBarPanel;
     private Runnable updateEcuAction;
+    private Consumer<Autoupdate.FirmwareArtifacts> checkedFirmwareListener = ignored -> {};
     private BiPredicate<BinaryProtocol, Consumer<FirmwareProgress>> remoteFirmwareUpdateAction;
     private Consumer<Runnable> exitRequestHandler;
     private LogViewerHost logViewerHost;
     private boolean firmwareUpdateInProgress;
-    private boolean updateSoftwareAvailable;
-    private boolean softwareRestartRequired;
     private boolean updateEcuAvailable;
     private boolean firmwareUpdateCheckInProgress;
     private int firmwareUpdateCheckGeneration;
@@ -321,7 +331,6 @@ public class MainFrame {
     private FrameOverlay unsavedTuneChangesOverlay;
     private boolean installerAnnouncementShown;
     private final JPanel installerBannerHost = new JPanel(new BorderLayout());
-    private final JPanel softwareUpdateBannerHost = new JPanel(new BorderLayout());
     private final JPanel remoteSupportBannerHost = new JPanel(new BorderLayout()) {
         @Override
         protected void paintComponent(Graphics g) {
@@ -390,8 +399,6 @@ public class MainFrame {
 
         installerBannerHost.setVisible(false);
         installerBannerHost.setOpaque(false);
-        softwareUpdateBannerHost.setVisible(false);
-        softwareUpdateBannerHost.setOpaque(false);
         createMenuBar();
         softwareUpdateCoordinator.addListener(this::applySoftwareUpdateState);
         // Keep the error bit in selective output polling on every tab, including after splash hand-off.
@@ -470,14 +477,24 @@ public class MainFrame {
 
         menuBar.add(fileMenu);
 
+        JMenu editMenu = new JMenu("Edit");
+        editMenu.setMnemonic(KeyEvent.VK_E);
+        undoItem.setText("Undo");
+        undoItem.setMnemonic(KeyEvent.VK_U);
+        undoItem.setEnabled(false);
+        editMenu.add(undoItem);
+        redoItem.setText("Redo");
+        redoItem.setMnemonic(KeyEvent.VK_R);
+        redoItem.setEnabled(false);
+        editMenu.add(redoItem);
+        menuBar.add(editMenu);
+
         JMenu actionsMenu = new JMenu("Actions");
         actionsMenu.setMnemonic(KeyEvent.VK_A);
 
-        updateSoftwareItem = new JMenuItem("Update Software");
-        updateSoftwareItem.setIcon(loadMenuIcon("refresh"));
-        updateSoftwareItem.setEnabled(false);
-        updateSoftwareItem.addActionListener(e -> onUpdateSoftwareClicked());
-        actionsMenu.add(updateSoftwareItem);
+        tunerUpdateButton = new TunerUpdateButton(softwareUpdateCoordinator, new TunerUpdateWindow(
+            softwareUpdateCoordinator, String.valueOf(Launcher.CONSOLE_VERSION), BundleUtil.readBundleFullNameNotNull().getBranchName(),
+            this::restartApplication, () -> tunerActionsAllowed), UiProperties.getDisplayName());
 
         checkEcuUpdateItem = new JMenuItem("Compare ECU with Downloaded Firmware…");
         checkEcuUpdateItem.setIcon(loadMenuIcon("refresh"));
@@ -518,6 +535,30 @@ public class MainFrame {
         menuBar.add(toolsMenu);
         rebuildToolsMenu();
 
+        // show/hide parts of the window; items are added as each part becomes hideable
+        JMenu viewMenu = new JMenu("View");
+        viewMenu.setMnemonic(KeyEvent.VK_V);
+        IndicatorStripSettings stripSettings = consoleUI.uiContext.indicatorStripSettings;
+        JCheckBoxMenuItem indicatorsItem = new JCheckBoxMenuItem(VIEW_INDICATORS, stripSettings.isStripVisible());
+        indicatorsItem.setMnemonic(KeyEvent.VK_I);
+        indicatorsItem.setToolTipText("Show the indicator strip on the Gauges and Tuning tabs");
+        indicatorsItem.addActionListener(e -> stripSettings.setStripVisible(indicatorsItem.isSelected()));
+        // the saved preferences are bound after start-up, so follow the setting rather than read it once
+        stripSettings.addListener(() -> indicatorsItem.setSelected(stripSettings.isStripVisible()));
+        viewMenu.add(indicatorsItem);
+        ViewSettings view = consoleUI.uiContext.viewSettings;
+        JCheckBoxMenuItem gaugesItem = new JCheckBoxMenuItem(VIEW_TUNING_GAUGES,
+            view.isShown(ViewSettings.Part.TUNING_GAUGES));
+        gaugesItem.setMnemonic(KeyEvent.VK_G);
+        gaugesItem.setToolTipText("Show the row of live values at the top of the Tuning tab");
+        gaugesItem.addActionListener(e -> view.setShown(ViewSettings.Part.TUNING_GAUGES, gaugesItem.isSelected()));
+        view.addListener(() -> gaugesItem.setSelected(view.isShown(ViewSettings.Part.TUNING_GAUGES)));
+        viewMenu.add(gaugesItem);
+        menuBar.add(viewMenu);
+
+        // [tag:tuner_vs_ecu_update_wording] About and the tuner's own update; Actions keeps the ECU actions
+        menuBar.add(tunerUpdateButton.createHelpMenu());
+
         menuBar.add(new MenuBarDivider());
 
         // The F1 badge replaces the accelerator text, so F1 is bound on the root pane instead
@@ -535,11 +576,15 @@ public class MainFrame {
         // FlatLaf embeds the menu bar in the window title bar everywhere except macOS. There the
         // custom title replaces FlatLaf's title text; the glue on both sides centres it.
         if (!SystemInfo.isMacOS) {
-            titleBarPanel = new TitleBarPanel();
+            // the product name in the title is the rusEFI Tuner button, with its update badge
+            titleBarPanel = new TitleBarPanel(tunerUpdateButton);
             menuBar.add(Box.createHorizontalGlue());
             menuBar.add(titleBarPanel);
             menuBar.add(Box.createHorizontalGlue());
             frame.getFrame().getRootPane().putClientProperty(FlatClientProperties.TITLE_BAR_SHOW_TITLE, false);
+        }
+        if (titleBarPanel == null) {
+            TunerUpdateButton.addToMenuBar(menuBar, tunerUpdateButton);
         }
 
         frame.getFrame().setJMenuBar(menuBar);
@@ -576,6 +621,10 @@ public class MainFrame {
 
     public void setUpdateEcuAction(Runnable action) {
         this.updateEcuAction = action;
+    }
+
+    public void setCheckedFirmwareListener(Consumer<Autoupdate.FirmwareArtifacts> listener) {
+        checkedFirmwareListener = listener;
     }
 
     public void setRemoteFirmwareUpdateAction(
@@ -716,26 +765,16 @@ public class MainFrame {
         return status == ConnectionStatusValue.CONNECTED;
     }
 
-    private FirmwareUpdateCheckResult checkFirmwareUpdate(String firmwareVersion) {
+    private Autoupdate.FirmwareArtifacts checkFirmwareUpdate(String firmwareVersion) {
         log.info("checkFirmwareUpdate: " + firmwareVersion);
         RusEfiSignature ecuSig = SignatureHelper.parse(firmwareVersion);
         if (ecuSig == null) {
             log.info("checkFirmwareUpdate: could not parse ECU signature");
-            return FirmwareUpdateCheckResult.UNABLE_TO_CHECK;
+            return null;
         }
         // ECU firmware follows the live ECU channel, not this console's software channel.
-        Autoupdate.FirmwareArtifacts artifacts = Autoupdate.downloadFirmwareForBranch(
+        return Autoupdate.downloadFirmwareForBranch(
             ecuSig.asBundleInfo(), percent -> {}, log::info);
-        String srecPath = artifacts.getSrecPath().orElse(artifacts.getBinPath().orElse(null));
-        if (srecPath == null) {
-            log.info("checkFirmwareUpdate: no identifiable firmware artifact found");
-            return FirmwareUpdateCheckResult.UNABLE_TO_CHECK;
-        }
-        String srecName = new File(srecPath).getName();
-        log.info("checkFirmwareUpdate: srec=" + srecName);
-        FirmwareUpdateCheckResult result = firmwareUpdateCheckResult(ecuSig, srecName);
-        log.info("checkFirmwareUpdate: result=" + result);
-        return result;
     }
 
     private void requestFirmwareUpdateCheck(boolean userInitiated) {
@@ -766,23 +805,23 @@ public class MainFrame {
         }
 
         Thread checkThread = new Thread(() -> {
-            FirmwareUpdateCheckResult result;
+            Autoupdate.FirmwareArtifacts artifacts;
             try {
-                result = checkFirmwareUpdate(firmwareVersion);
+                artifacts = checkFirmwareUpdate(firmwareVersion);
             } catch (RuntimeException e) {
                 log.error("checkFirmwareUpdate failed", e);
-                result = FirmwareUpdateCheckResult.UNABLE_TO_CHECK;
+                artifacts = null;
             }
-            FirmwareUpdateCheckResult completedResult = result;
+            Autoupdate.FirmwareArtifacts completed = artifacts;
             SwingUtilities.invokeLater(() -> completeFirmwareUpdateCheck(
-                generation, firmwareVersion, completedResult, userInitiated));
+                generation, firmwareVersion, completed, userInitiated));
         }, "firmware-update-check");
         checkThread.setDaemon(true);
         checkThread.start();
     }
 
     private void completeFirmwareUpdateCheck(int generation, String firmwareVersion,
-                                             FirmwareUpdateCheckResult result, boolean userInitiated) {
+                                             Autoupdate.FirmwareArtifacts artifacts, boolean userInitiated) {
         if (generation != firmwareUpdateCheckGeneration) {
             return;
         }
@@ -796,6 +835,11 @@ public class MainFrame {
             return;
         }
 
+        String path = artifacts == null ? null : artifacts.getSrecPath().orElse(artifacts.getBinPath().orElse(null));
+        String name = path == null ? null : new File(path).getName();
+        FirmwareUpdateCheckResult result = firmwareUpdateCheckResult(SignatureHelper.parse(firmwareVersion), name);
+        log.info("checkFirmwareUpdate: srec=" + name + " result=" + result);
+        checkedFirmwareListener.accept(result == FirmwareUpdateCheckResult.UNABLE_TO_CHECK ? null : artifacts);
         applyFirmwareUpdateCheckResult(result);
         if (userInitiated && firmwareUpdateCheckOverlay != null) {
             showFirmwareUpdateCheckResult(result);
@@ -1022,7 +1066,6 @@ public class MainFrame {
             installRemoteSupportBanner();
         }
         banners.add(remoteSupportBannerHost);
-        banners.add(softwareUpdateBannerHost);
         banners.add(installerBannerHost);
         wrapper.add(banners, BorderLayout.NORTH);
         wrapper.add(content, BorderLayout.CENTER);
@@ -1127,129 +1170,25 @@ public class MainFrame {
         firmwareUpdateCheckOverlay.requestInitialFocus();
     }
 
-    private void onUpdateSoftwareClicked() {
-        if (softwareRestartRequired) {
-            restartApplication();
-            return;
-        }
-        softwareUpdateCoordinator.install();
-    }
-
+    /**
+     * The tuner's own update is shown by the {@link TunerUpdateButton} in the title and its window, also opened from
+     * the Help menu; here the window in use only asks once. [tag:tuner_vs_ecu_update_wording]
+     */
     private void applySoftwareUpdateState(SoftwareUpdateCoordinator.State state) {
         switch (state) {
-            case CHECKING:
-                updateSoftwareItem.setText("Checking for Software Updates…");
-                setUpdateSoftwareAvailable(false);
-                break;
             case AVAILABLE:
-                softwareRestartRequired = false;
-                updateSoftwareItem.setText("Update Software");
-                setUpdateSoftwareAvailable(true);
-                hideSoftwareUpdateBanner();
                 SwingUtilities.invokeLater(() ->
                     ApplicationUpdatePrompt.show(frame.getFrame(), softwareUpdateCoordinator));
                 break;
-            case AVAILABLE_DEFERRED:
-                softwareRestartRequired = false;
-                updateSoftwareItem.setText("Update Software");
-                setUpdateSoftwareAvailable(true);
-                showDeferredSoftwareUpdate();
-                break;
-            case INSTALLING:
-                softwareRestartRequired = false;
-                updateSoftwareItem.setText("Updating Software…");
-                setUpdateSoftwareAvailable(false);
-                showSoftwareUpdateBanner("Downloading application update…");
-                break;
             case RESTART_REQUIRED:
-                showSoftwareRestartRequired();
                 // [tag:update_restart_prompt] asks once per session, unless the startup window already did
                 SwingUtilities.invokeLater(() ->
                     ApplicationUpdatePrompt.showRestart(frame.getFrame(), softwareUpdateCoordinator,
                         this::restartApplication));
                 break;
-            case FAILED:
-                softwareRestartRequired = false;
-                updateSoftwareItem.setText("Retry Software Update");
-                setUpdateSoftwareAvailable(true);
-                showSoftwareUpdateFailed();
-                break;
             default:
-                softwareRestartRequired = false;
-                updateSoftwareItem.setText("Update Software");
-                hideSoftwareUpdateBanner();
-                // The check runs whatever the auto-update setting, so idle means nothing to offer.
-                setUpdateSoftwareAvailable(false);
                 break;
         }
-    }
-
-    private void showDeferredSoftwareUpdate() {
-        JButton update = new JButton("Update now");
-        update.addActionListener(e -> softwareUpdateCoordinator.install());
-        showSoftwareUpdateBanner("Application update available.", update);
-    }
-
-    private void showSoftwareUpdateFailed() {
-        JButton later = new JButton("Later");
-        later.addActionListener(e -> softwareUpdateCoordinator.later());
-        JButton retry = new JButton("Retry");
-        retry.addActionListener(e -> softwareUpdateCoordinator.install());
-        showSoftwareUpdateBanner("Application update failed. You can retry.", later, retry);
-    }
-
-    private void showSoftwareUpdateBanner(String text, JButton... buttons) {
-        JPanel banner = new JPanel(new BorderLayout(12, 0));
-        banner.setBackground(FrameOverlay.themed("Console.InstallerBanner.background", new Color(255, 243, 205)));
-        banner.setBorder(BorderFactory.createCompoundBorder(
-            BorderFactory.createMatteBorder(0, 0, 1, 0,
-                FrameOverlay.themed("Console.InstallerBanner.borderColor", new Color(180, 140, 50))),
-            BorderFactory.createEmptyBorder(6, 12, 6, 6)
-        ));
-        JLabel message = new JLabel(text);
-        message.setFont(message.getFont().deriveFont(Font.BOLD));
-        banner.add(message, BorderLayout.CENTER);
-        if (buttons.length > 0) {
-            JPanel actions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 0, 0));
-            actions.setOpaque(false);
-            for (int i = 0; i < buttons.length; i++) {
-                if (i > 0) {
-                    actions.add(Box.createHorizontalStrut(5));
-                }
-                JButton button = buttons[i];
-                actions.add(button);
-            }
-            banner.add(actions, BorderLayout.EAST);
-        }
-        softwareUpdateBannerHost.removeAll();
-        softwareUpdateBannerHost.add(banner, BorderLayout.CENTER);
-        softwareUpdateBannerHost.setVisible(true);
-        softwareUpdateBannerHost.revalidate();
-        softwareUpdateBannerHost.repaint();
-    }
-
-    private void hideSoftwareUpdateBanner() {
-        softwareUpdateBannerHost.setVisible(false);
-        softwareUpdateBannerHost.removeAll();
-        softwareUpdateBannerHost.revalidate();
-        softwareUpdateBannerHost.repaint();
-    }
-
-    private void showSoftwareRestartRequired() {
-        softwareRestartRequired = true;
-        setUpdateSoftwareAvailable(true);
-        applySoftwareRestartRequired(updateSoftwareItem);
-
-        JButton later = new JButton("Restart later");
-        later.addActionListener(e -> later.setVisible(false));
-        JButton restart = new JButton("Restart now");
-        restart.addActionListener(e -> restartApplication());
-        showSoftwareUpdateBanner("Application update ready. Restart to finish updating.", later, restart);
-    }
-
-    static void applySoftwareRestartRequired(JMenuItem updateItem) {
-        updateItem.setText("Restart Application");
-        updateItem.setEnabled(true);
     }
 
     private void restartApplication() {
@@ -1257,7 +1196,7 @@ public class MainFrame {
             if (Autoupdate.startUpdatedConsole()) {
                 frame.getFrame().dispose();
             } else {
-                showMessageOverlay("The updated application could not be started. Please try restarting manually.");
+                showMessageOverlay("The updated rusEFI Tuner couldn't be started. Please close it and open it again.");
             }
         });
     }
@@ -1466,6 +1405,17 @@ public class MainFrame {
     }
 
     /**
+     * Edit › Undo / Redo: the tune's, showing Ctrl+Z / Ctrl+Y. The keys themselves work where the tune is on
+     * screen (Tuning, Gauges, page windows), not from every tab ([tag:tune_undo_keys]).
+     */
+    public void setEditActions(Action undoAction, Action redoAction) {
+        undoItem.setAction(undoAction);
+        undoItem.setMnemonic(KeyEvent.VK_U);
+        redoItem.setAction(redoAction);
+        redoItem.setMnemonic(KeyEvent.VK_R);
+    }
+
+    /**
      * File › Create Restore Point… and Restore Points…; disabled like the tune actions while firmware is being
      * updated. [tag:restore_points]
      */
@@ -1505,11 +1455,6 @@ public class MainFrame {
         refreshFirmwareUpdateExclusion();
     }
 
-    private void setUpdateSoftwareAvailable(boolean available) {
-        updateSoftwareAvailable = available;
-        refreshFirmwareUpdateExclusion();
-    }
-
     private void setUpdateEcuAvailable(boolean available) {
         updateEcuAvailable = available;
         refreshFirmwareUpdateExclusion();
@@ -1532,7 +1477,9 @@ public class MainFrame {
         restorePointsItem.setEnabled(localTuneReplacementAllowed && restorePointsAction != null
             && restorePointsAction.isEnabled());
         boolean firmwareActionsAllowed = localTuneReplacementAllowed;
-        updateSoftwareItem.setEnabled(firmwareActionsAllowed && updateSoftwareAvailable);
+        // the menu item only opens the rusEFI Tuner window; Download and Restart there wait for the ECU operation
+        tunerActionsAllowed = firmwareActionsAllowed;
+        tunerUpdateButton.getWindow().refreshActions();
         // DevicePane disables these tabs while flashing; a tab opened now would miss that
         toolTabsAllowed = firmwareActionsAllowed;
         updateToolTabItemsEnabled();

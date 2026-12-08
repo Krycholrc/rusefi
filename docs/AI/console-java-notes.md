@@ -6,6 +6,13 @@ Swing invariants, headless tests, keyboard shortcuts, themes and Java version co
 
 A `JFrame` has exactly one glass pane (`JFrame.setGlassPane` delegates to `getRootPane().setGlassPane`). In the console TWO subsystems both grab the main frame's glass pane: `MainFrame`'s `FrameOverlay`s (config error, unsaved-tune, firmware-update prompts) and `TabbedPanel.installGlassPane()` (the loading/updating/critical-error `statusGlassPane`). They only coexist because `installGlassPane` runs once early (on the tabbedPane's `SHOWING_CHANGED` `invokeLater`) and `showOverlay` save/restores `previousGlassPane`. Any `FrameOverlay` shown *during* start-up races that install and gets silently replaced by the invisible status pane while `activeOverlay` still points at the orphan - the overlay is logically "up" but never on screen (issue #10219, config-error overlay shown at connect time). If you add or move a start-up overlay, make it displacement-aware: re-assert when `frame.getGlassPane() != yourOverlay` (see `ConfigErrorOverlayController`'s `displaced` predicate). A single glass-pane arbiter would remove the whole class of bug.
 
+### JLayer glass panes start hidden
+
+A `JLayer`'s own glass pane (unrelated to the frame's) is not visible until `setVisible(true)`, so
+anything added to it is never painted even when the child itself is visible. Once visible, the
+default empty glass pane still lets mouse events through except over its visible children.
+`HoverCloseLayer` (the red hover × that hides the indicator strip and Tuning gauge row) relies on both.
+
 ### Swing startup readiness in tests
 
 An enabled control can be a transient state between startup operations. In
@@ -51,6 +58,112 @@ drops every row to its minimum size: a `JScrollPane` collapses to about one row.
 preferred size constant while it is edited: give scroll panes a minimum equal to their preferred
 size, reserve fixed-size slots for changing content, and switch alternatives with `CardLayout`
 rather than `setVisible` (see `CustomIndicatorDialog`, `contentKeepsItsSizeWhileEditing`).
+
+### Tuning pages fill the window
+
+`[tag:page_fills_window]` A Tuning page that holds a table or curve is laid out at least as tall
+as its window, and only the tables and curves take the extra height; settings keep their natural
+height. `FillHeight` marks each table and curve and every container above it that passes height
+on (a `FillHeight.Column`, the middle of a `BorderLayout`, a horizontal `BoxLayout`). A row of
+panels side by side (`WrapLayout`) or the top or bottom of a border layout breaks the chain, and a
+page without a complete chain stays at its content height. A stretched table must still report
+its natural row height as its preferred size (`TuningTableView.getPreferredScrollableViewportSize`):
+otherwise a page that grew with the window keeps that height when the window shrinks.
+
+`[tag:panel_dividers]` On such a page `FillHeight.installDividers` adds a `PanelDivider` between
+panels side by side (an `xAxis` dialog, or the west/centre/east panels of a `border` dialog,
+which become one `FillHeight.Row`) and between two tables or curves stacked next to each other in
+a column. None goes between settings and a table above or below them: settings keep their height,
+so there is nothing to trade. A dragged divider stores a weight on tables and curves (their share
+of the room) and a pixel size on settings panels. A divider beside a panel hidden by its setting
+takes no room.
+
+`[tag:panel_sizes]` `PanelSizes` keeps each page's sizes in the `table_orientation` settings under
+`panel_sizes/<page id>`, with a signature of the page's rows and columns of panels (`R:fg`: a row of
+a fixed-size panel and a growing one). A page whose shape no longer matches, such as after an INI
+update, opens at natural sizes; a page back at its natural sizes keeps nothing. "Reset layout" in a
+divider's right-click menu resets the whole page; a double-click resets that divider's row or
+column.
+
+`[tag:panel_maximize]` `PanelMaximizer` lets a table or curve with a divider beside it take the
+whole page: hovering it shows a button in its top-right corner (moved left when it would cover the
+page's detach corner). Maximizing hides the panel's visible siblings at every level up to the page
+content, except header rows marked `PanelMaximizer.KEEP` ("About this page"); restoring (the
+button again, or Esc) shows exactly those again and re-applies the settings' show/hide expressions.
+The button lives on the `DialogViewport` at index 0, so the card is `getPanelFrame()`, not
+`getComponent(0)`. The hover uses a toolkit mouse listener registered only while the page is
+displayable. Esc is bound only while a panel is maximized, so it still cancels a cell edit
+otherwise. Opening another page forgets the maximized state; it is not saved.
+
+`[tag:panel_move]` `PanelMover` lets the user rearrange the page's outermost divider group (the
+shallowest container holding a `PanelDivider`); panels nested deeper move with their block.
+`PanelArrangement` holds the arrangement as a normalized tree of rows and columns whose leaves are
+the blocks' INI order. The grip left of the maximize button starts a drag: the middle of another
+panel swaps the two, its sides split it, and a band along the group's edge docks the panel along
+the whole edge, turning a remaining row or column of the same direction. A drop that changes
+nothing shows no area. Moving rebuilds the group with new `FillHeight.Row`/`Column` containers
+and dividers (`FillHeight.addDividers`), clears dragged sizes and saves `panel_layout/<page id>`:
+the tree plus an identity of the panels (grows or not, and the name); a page whose panels changed
+opens as the INI lays it out. The saved arrangement is applied before `PanelSizes.restore`, because
+size signatures depend on it. "Reset layout" (divider or grip menu) also resets the arrangement.
+
+`[tag:panel_gap]` Panels keep `PanelGap.SIZE` (12 px) between their outlines. `spacePanels` puts
+a `PanelGap` between all panels of an `xAxis` dialog and between consecutive panel blocks
+(client property `rusefi.panelBlock`: titled panels, tables, curves, a west/east row) in a
+column; setting rows get none. A vertical gap subtracts the `GradientTitleBorder.VERTICAL_MARGIN`
+a titled neighbour keeps itself. A gap beside a hidden panel takes no room. `PanelDivider` extends
+`PanelGap` and is as thick: `installDividers` turns a gap between two growers into a divider and
+drops the gaps of a row it converts, so code that walks a group's panels must skip `PanelGap`,
+not only `PanelDivider`. The west/east row uses `WrapLayout.gapsBetweenOnly()`, which lays out
+itself: FlowLayout keeps a gap around the rows and wraps a row that fits only without them. Border
+dialogs use `ConstrainedBorderLayout(SIZE, SIZE / 2)`. Command buttons one under the other are
+`COMMAND_GAP` apart, and plain text rows right after a button are muted as its notes; plain text
+rows are transparent.
+
+`[tag:panel_header]` Every titled panel, and every table or curve on a dialog page, is a card with one
+header line (`prepareTitledCard`): `GradientTitleBorder.setTitleLine(header)` makes the border keep
+only its outline margin above the content and centre the painted title on the header row. Its
+right end holds INI link lines as labels ("Fuel guide ↗"), "About this section", then the
+`PanelMaximizer.ActionsCell` (client property `PanelMaximizer.ACTIONS` on the card). Once the page is
+laid out, `PanelMaximizer.setPanels` puts the grip (movable panels) and maximize button (tables and
+curves that can take the page) into those cells: always shown, muted until hovered. The page's
+detach button is an ordinary button at the right end of the page's own header line, after "About
+this page" (`[tag:page_detach_button]`); a page without that link gets a header line for the
+button alone, hidden while the page cannot be detached. The header line is kept when a panel is
+maximized, so no panel button can end up under the detach button. The page line's right end is
+indented by a card's `GradientTitleBorder.PADDING` plus `PanelMaximizer.ActionsCell.GAP`, so its
+buttons end on the same vertical line as the right-hand panel's buttons below
+(`[tag:header_buttons_column]`). In the main Tuning view the
+same line names the page on the left (`[tag:page_title_bar]`, `CalibrationDialogWidget.PAGE_TITLE`):
+`CalibrationPanelWorkspace.panelTitle`, the dialog's title or else its menu entry's label, as
+used for detached window titles. Detached windows leave it out, since their title bar names the
+page; a standalone table or curve page hides its own title then. Tables and curves hide their own title (toolbar label, chart
+heading) in a card; standalone table and curve pages keep it. The card's content is
+`CalibrationDialogWidget.panelBody(card)`, not the card itself: code that looks for a panel's
+layout, east panel or first row must go through it. `TriggerImageHelper.addTriggerPanelExtras` gets
+the panel's name explicitly because the body has none.
+
+`[tag:trigger_wheel_panel]` A trigger sub-panel (Primary Trigger, Cam Inputs) in a column layout
+shows its wheel on top of its own settings, inside the same panel (`TRIGGER_WHEEL`, a fixed
+`WHEEL_HEIGHT`; cam wheels side by side). The page keeps one panel per INI panel, the settings
+keep their full width, and the trigger panels grow so they share the window width with a divider
+between them and can be moved. A trigger dialog shown as the page itself, or a panel whose body is
+not a column, keeps the older preview strip on its right.
+
+`[tag:row_short_of_room]` When a `FillHeight.Row` without dragged weights is narrower than its
+panels want, tables, curves and growing settings panels first give up width down to their minimum,
+then the fixed settings panels down to theirs (their rows squeeze, then wrap), each in proportion
+to what it can spare. Still short, every panel narrows further in proportion to its width, so none
+is pushed past the right edge. Pages never scroll sideways: a table card's minimum comes from its
+toolbar and is often wider than its share of a laptop window.
+
+`[tag:setting_row_squeeze]` `SettingRowLayout` keeps a setting row on one line while its drop-down
+editor can give up to `SQUEEZE_SHARE` of its preferred width, and only then wraps the editor under
+the label. Without it, a pin row (drop-down plus Pinout button) in a column narrowed by a trigger
+picture wraps while its neighbours stay inline, and the editors no longer line up. Text fields
+are never squeezed. Once wrapped, a drop-down still narrows on its second line so a Pinout
+button after it keeps its whole width. Callout rows ('!' and '#' INI lines) use `CalibrationFieldFactory.ROW_INDENT`
+on both sides, so the box starts where setting names start, with `CALLOUT_GAP` between callouts.
 
 ### Button labels must never end in "..."
 
@@ -126,6 +239,13 @@ JViewport extent (and table offset within its view), not just the table's own
 height; re-evaluate after ancestor resize/layout as well as local resize.
 
 - Whenever Console keyboard shortcuts are added, changed, or removed, update the user-facing legend in `java_console/ui/src/main/java/com/rusefi/ui/console/ShortcutsDialog.java` in the same change. Describe the action, focus/context restrictions, and relevant modifiers; keep the corresponding button/menu tooltips and accelerators consistent with the legend.
+- Window-wide keys (`WHEN_IN_FOCUSED_WINDOW`) fire only while their host component is showing, so binding
+  a key on a toolbar ties it to the tab showing that toolbar. Swing passes the key on to the next binding when
+  the bound `Action.isEnabled()` returns false; tune Undo / Redo (`[tag:tune_undo_keys]`) uses this to leave
+  Ctrl+Z to the Gauges arrange mode and to do nothing when there is nothing to undo.
+- A `JTable` with `autoStartsEdit` (the default) opens a cell editor for any unbound key, Ctrl combinations
+  included, and consumes it, so a window-wide Ctrl key never arrives while the table has focus. Either set
+  `JTable.autoStartsEdit` to false (TuningTableView) or let the key through in `processKeyBinding` (CurveWidget).
 
 ## Console theme files
 

@@ -112,7 +112,7 @@ public class CalibrationFieldFactory {
         // a row with help shows its help card; tooltips that only repeat the row would compete with it
         helpText = SettingHelpCard.usefulHelp(helpText);
         boolean hasHelp = helpText != null;
-        row.add(Box.createHorizontalStrut(10));
+        row.add(Box.createHorizontalStrut(ROW_INDENT));
 
         String labelText = field.getUiName();
         JLabel label = hasHelp ? new HelpNameLabel(labelText) : new JLabel(labelText);
@@ -439,15 +439,17 @@ public class CalibrationFieldFactory {
         }
         JLabel label = new JLabel(stripStylePrefix(uiName));
         applyStyle(label);
-        label.setOpaque(true);
+        // plain text sits on the card; only an INI colour gets a background of its own
+        label.setOpaque(uiName != null && (uiName.startsWith(RED_PREFIX) || uiName.startsWith(BLUE_PREFIX)));
         label.setAlignmentX(Component.LEFT_ALIGNMENT);
         applyBackgroundColor(label, uiName);
         applyLinkLogic(label, uiName);
 
         JPanel row = createRowPanel();
-        row.add(Box.createHorizontalStrut(10));
+        row.add(Box.createHorizontalStrut(ROW_INDENT));
         row.add(label);
         fixRowHeight(row);
+        row.putClientProperty(TEXT_ROW, label);
         return row;
     }
 
@@ -468,10 +470,39 @@ public class CalibrationFieldFactory {
         }
 
         JPanel row = createRowPanel();
-        row.add(Box.createHorizontalStrut(10));
+        row.add(Box.createHorizontalStrut(ROW_INDENT));
         row.add(button);
+        // [tag:panel_gap] buttons one under the other stay COMMAND_GAP apart
+        row.setBorder(BorderFactory.createEmptyBorder(COMMAND_GAP / 2, 0, COMMAND_GAP / 2, 0));
         fixRowHeight(row);
+        row.putClientProperty(COMMAND_ROW, Boolean.TRUE);
         return row;
+    }
+
+    /** Between two command buttons one under the other. */
+    static final int COMMAND_GAP = 6;
+    private static final String COMMAND_ROW = "rusefi.commandRow";
+    /** Client property of a plain text row: its label. */
+    private static final String TEXT_ROW = "rusefi.textRow";
+
+    /**
+     * Text lines right after a command button explain it: they are shown muted, so the buttons
+     * and what they do read as groups rather than one block of text.
+     */
+    static void muteCommandNotes(Container container) {
+        boolean afterCommand = false;
+        for (Component child : container.getComponents()) {
+            Object note = child instanceof JComponent ? ((JComponent) child).getClientProperty(TEXT_ROW) : null;
+            if (child instanceof JComponent && ((JComponent) child).getClientProperty(COMMAND_ROW) != null) {
+                afterCommand = true;
+            } else if (afterCommand && note instanceof JLabel) {
+                if (!((JLabel) note).isOpaque()) {
+                    ((JLabel) note).setForeground(TuningStyle.muted());
+                }
+            } else {
+                afterCommand = false;
+            }
+        }
     }
 
     private static JCheckBox createCheckBox(EnumIniField enumField, IniField iniField, String currentValue, ConfigurationImage workingImage, Runnable onChange) {
@@ -670,10 +701,23 @@ public class CalibrationFieldFactory {
         return PinoutLookup.pinChoice(comboBox.getSelectedItem());
     }
 
+    /** [tag:tune_undo_keys] Marks a setting field that writes each keystroke into the tune. */
+    private static final String SETTING_TEXT_ENTRY = "rusefi.settingTextEntry";
+
+    /**
+     * [tag:tune_undo_keys] True for a setting's text field, whose keystrokes go into the tune as typed; the
+     * Tuning toolbar keeps its typing as one undo step until it loses focus.
+     */
+    static boolean isSettingTextEntry(Component component) {
+        return component instanceof JComponent
+            && Boolean.TRUE.equals(((JComponent) component).getClientProperty(SETTING_TEXT_ENTRY));
+    }
+
     private static JTextField createTextField(IniField iniField, String currentValue,
                                               ConfigurationImage workingImage, Runnable onChange,
                                               int fieldEditorWidth) {
         CalibrationTextField textField = createTextFieldComponent(iniField, currentValue);
+        textField.putClientProperty(SETTING_TEXT_ENTRY, Boolean.TRUE);
         if (fieldEditorWidth > 0) {
             textField.setFieldEditorWidth(Math.min(fieldEditorWidth, MAX_FIELD_EDITOR_WIDTH));
             Dimension size = textField.getPreferredSize();
@@ -931,8 +975,18 @@ public class CalibrationFieldFactory {
 
     /** A link-only text line outside a titled group: the link by name, opening the URL on click. */
     static JPanel createLinkRow(String uiName) {
+        JLabel label = createLinkLabel(uiName, null);
+        JPanel row = createRowPanel();
+        row.add(Box.createHorizontalStrut(ROW_INDENT));
+        row.add(label);
+        fixRowHeight(row);
+        return row;
+    }
+
+    /** An INI text line that is only a link, as a link: "Fuel guide ↗" in a group titled Fuel. */
+    static JLabel createLinkLabel(String uiName, String groupTitle) {
         String url = linkUrl(uiName);
-        JLabel label = new JLabel(linkName(uiName, null));
+        JLabel label = new JLabel(linkName(uiName, groupTitle));
         label.setForeground(TuningStyle.color("Console.Link.foreground", Color.BLUE));
         label.setToolTipText(url);
         label.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
@@ -942,12 +996,13 @@ public class CalibrationFieldFactory {
                 openUrl(url);
             }
         });
-        JPanel row = createRowPanel();
-        row.add(Box.createHorizontalStrut(10));
-        row.add(label);
-        fixRowHeight(row);
-        return row;
+        return label;
     }
+
+    /** Where a setting row's name starts: the strut at the start of every row. */
+    static final int ROW_INDENT = 10;
+    /** Between two callouts one under the other. */
+    static final int CALLOUT_GAP = 8;
 
     /** Name of the callout box drawn for a '!' or '#' INI text line, for tests. */
     static final String CALLOUT_NAME = "iniCallout";
@@ -978,7 +1033,8 @@ public class CalibrationFieldFactory {
         box.setAlignmentX(Component.LEFT_ALIGNMENT);
 
         JPanel row = createRowPanel();
-        row.setBorder(BorderFactory.createEmptyBorder(2, 0, 2, 0));
+        // [tag:panel_gap] the box starts where the setting names do and ends as far from the right
+        row.setBorder(BorderFactory.createEmptyBorder(CALLOUT_GAP / 2, ROW_INDENT, CALLOUT_GAP / 2, ROW_INDENT));
         row.add(box);
         fixRowHeight(row);
         return row;

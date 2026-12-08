@@ -10,6 +10,7 @@ import com.opensr5.ini.TsStringFunction;
 import com.opensr5.ini.field.ArrayIniField;
 import com.opensr5.ini.field.IniField;
 import com.opensr5.ini.field.PcVariableArrayIniField;
+import com.rusefi.ui.util.WrapLayout;
 import com.rusefi.ui.widgets.JoinedButtons;
 
 import javax.swing.*;
@@ -56,7 +57,9 @@ public class CurveWidget {
         protected boolean processKeyBinding(KeyStroke stroke, KeyEvent event, int condition, boolean pressed) {
             if (condition == WHEN_ANCESTOR_OF_FOCUSED_COMPONENT && event != null
                 && event.getID() == KeyEvent.KEY_PRESSED && !isEditing()
-                && DeltaControls.isDeltaKey(event.getKeyChar())) {
+                && (DeltaControls.isDeltaKey(event.getKeyChar())
+                    // [tag:tune_undo_keys] reaches the tune's Undo / Redo instead of opening an editor
+                    || TuningToolbarWidget.isUndoRedoKey(event))) {
                 return false;
             }
             return super.processKeyBinding(stroke, event, condition, pressed);
@@ -84,6 +87,7 @@ public class CurveWidget {
     private String xLabel;
     private String yLabel;
     private String curveTitle;
+    private boolean titleShown = true;
     private final boolean readOnly;
     private int xDigits;
     private int yDigits;
@@ -99,7 +103,14 @@ public class CurveWidget {
     /** Plots the whole range the values may take, from the field limits, instead of the INI's suggested range. */
     private final JToggleButton fitToLimitsButton = new JToggleButton("Fit to limits");
     /** The row above the plot: Δ and its operators, then the toggle; hidden for read-only curves. */
-    private final JPanel toolbar = new JPanel();
+    private final JPanel toolbar = new JPanel() {
+        @Override
+        public Dimension getMinimumSize() {
+            // A narrow curve lays out at minimum sizes: the toolbar still needs every wrapped line.
+            Dimension preferred = getPreferredSize();
+            return new Dimension(Math.min(super.getMinimumSize().width, preferred.width), preferred.height);
+        }
+    };
     private final JoinedButtons fitToLimitsGroup = new JoinedButtons(fitToLimitsButton);
     /** Δ with + − × ÷ =, as in tables; applies to the selected Y values. */
     private final DeltaControls delta = new DeltaControls(this::applyDeltaOperation);
@@ -132,6 +143,18 @@ public class CurveWidget {
                 return editor;
             }
         });
+        // [tag:tune_undo_keys] Ctrl+Z first drops the typed value; the next one undoes the tune
+        Runnable cancelEntry = () -> {
+            if (table.isEditing()) {
+                table.getCellEditor().cancelCellEditing();
+            }
+            table.requestFocusInWindow();
+        };
+        TuningToolbarWidget.bindUndoCancelsEntry(table, JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT,
+            table::isEditing, cancelEntry);
+        TuningToolbarWidget.bindUndoCancelsEntry(
+            (JComponent) ((DefaultCellEditor) table.getDefaultEditor(Object.class)).getComponent(),
+            JComponent.WHEN_FOCUSED, table::isEditing, cancelEntry);
         table.setCellSelectionEnabled(true);
         table.setSelectionMode(ListSelectionModel.MULTIPLE_INTERVAL_SELECTION);
         table.setToolTipText(readOnly ? "ECU page values are read-only" :
@@ -186,9 +209,11 @@ public class CurveWidget {
             canvas.repaint();
             table.repaint();
         });
-        toolbar.setLayout(new FlowLayout(FlowLayout.LEFT, JoinedButtons.ROW_GAP, 0));
+        // A narrow curve, such as beside a VE blend table, wraps its buttons onto more lines; a
+        // FlowLayout stayed one line tall and cut off the buttons that wrapped.
+        toolbar.setLayout(new WrapLayout(FlowLayout.LEFT, JoinedButtons.ROW_GAP, JoinedButtons.ROW_GAP).gapsBetweenOnly());
         toolbar.setOpaque(false);
-        toolbar.setBorder(BorderFactory.createEmptyBorder(0, -JoinedButtons.ROW_GAP, JoinedButtons.ROW_GAP, 0));
+        toolbar.setBorder(BorderFactory.createEmptyBorder(0, 0, JoinedButtons.ROW_GAP, 0));
         if (!readOnly) {
             for (JComponent part : delta.toolbarParts()) {
                 toolbar.add(part);
@@ -683,6 +708,17 @@ public class CurveWidget {
         return new Double[0];
     }
 
+    /** The curve's title with its INI expressions resolved. */
+    public String getTitle() {
+        return curveTitle;
+    }
+
+    /** [tag:panel_header] Leaves the title out of the chart when the panel's header shows it. */
+    public void setTitleShown(boolean shown) {
+        titleShown = shown;
+        canvas.repaint();
+    }
+
     public JPanel getContentPane() {
         return content;
     }
@@ -823,8 +859,10 @@ public class CurveWidget {
             g2.setFont(font.deriveFont(Font.BOLD));
             g2.setColor(TuningStyle.color("Console.Tuning.curve.title", Color.DARK_GRAY));
             String title = curveTitle;
-            int titleWidth = g2.getFontMetrics().stringWidth(title);
-            g2.drawString(title, (getWidth() - titleWidth) / 2, 15);
+            if (titleShown) {
+                int titleWidth = g2.getFontMetrics().stringWidth(title);
+                g2.drawString(title, (getWidth() - titleWidth) / 2, 15);
+            }
             g2.setFont(font);
 
             g2.setColor(labelColor());

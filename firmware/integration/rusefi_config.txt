@@ -107,7 +107,7 @@
 ! This is the version of the data stored in flash configuration
 ! Any time an incompatible change is made to the configuration format stored in flash,
 ! update this string to the current date!
-#define FLASH_DATA_VERSION 261107
+#define FLASH_DATA_VERSION 261208
 
 ! Remove next line when Java toolset gets adjusted to load those from json config into VariablesRegistry
 ! Also remove file integration/generated/rusefi_config_generated_enums.txt
@@ -132,6 +132,9 @@ struct_no_prefix engine_configuration_s
 #define BLOCKING_FACTOR 1024
 
 #define SENT_INPUT_COUNT 1
+
+! MCU unique device ID width in 32-bit words (96 bits on STM32)
+#define MCU_UID_WORDS 3
 
 ! more normal people are tired of us using 'true'/'false', we need to start removing. At least we have to stop adding :)
 #define TRUE_FALSE_COUNT_LIMIT 62
@@ -1822,8 +1825,7 @@ Gpio camSimulatorPin
 
 pin_output_mode_e camSimulatorPinMode
 
-int anotherCiTest
-  uint32_t[3 iterate] device_uid
+  uint32_t[MCU_UID_WORDS iterate] device_uid
 
 	adc_channel_e[RANGE_INPUT_COUNT iterate] tcu_rangeAnalogInput;
 	float tcu_rangeSensorBiasResistor;;"Ohm", 1, 0, 0, 200000, 1

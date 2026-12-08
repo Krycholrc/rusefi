@@ -42,13 +42,9 @@ class VeGeneratorButtonTest {
                 assertSame(help.getParent().getParent(), generators.get(0).getParent().getParent(),
                     "One header row for About this page and the generator");
                 assertEquals(1, generators.get(0).getParent().getComponentCount(), "the generator at the left");
-                // [tag:detach_button_corner] the hover detach button must not cover "About this page"
-                assertEquals(CalibrationDialogWidget.HEADER_CORNER_RESERVE,
-                    ((JComponent) help.getParent()).getInsets().right, "the page's top-right corner stays free");
-                int clearOfCardEdge = CalibrationDialogWidget.HEADER_CORNER_RESERVE
-                    + CalibrationDialogWidget.FRAME_PADDING + 1 + 4;
-                assertTrue(clearOfCardEdge >= DetachPanelLayer.CORNER_WIDTH, "the link is not under the button");
-                assertTrue(clearOfCardEdge <= DetachPanelLayer.CORNER_WIDTH + 2, "no big gap before the button");
+                assertEquals(com.rusefi.ui.laf.GradientTitleBorder.PADDING + PanelMaximizer.ActionsCell.GAP,
+                    ((JComponent) help.getParent()).getInsets().right,
+                    "[tag:header_buttons_column] indented like the panels' header buttons, no wider corner kept free");
 
                 // The table on its own has no topic help in this INI: the button keeps its row.
                 widget.update("veTableTbl", ini, image);
