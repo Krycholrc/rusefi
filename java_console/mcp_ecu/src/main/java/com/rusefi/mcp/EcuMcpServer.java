@@ -10,9 +10,12 @@ import com.rusefi.core.MessagesCentral;
 import com.rusefi.tune.xml.Msq;
 import com.rusefi.sensor_logs.MlgTune;
 import com.rusefi.ui.lua.LuaIncludeSyntax;
+import com.rusefi.io.IoStream;
 import com.rusefi.io.LinkManager;
 import com.rusefi.io.UpdateOperationCallbacks;
 import com.rusefi.util.TuneSnapshot;
+import com.rusefi.io.UiLinkManagerHelper;
+import com.rusefi.io.tcp.CanTcpProxy;
 import com.rusefi.io.lua.LuaService;
 import com.rusefi.maintenance.CalibrationsHelper;
 import com.rusefi.maintenance.CalibrationsInfo;
@@ -494,13 +497,21 @@ public class EcuMcpServer {
         tools.add(tool("reboot",
                 "Reboot the ECU (send '" + Integration.CMD_REBOOT + "'). The serial link drops while the ECU " +
                         "restarts — reconnect (any ECU-touching tool reconnects implicitly) after a few seconds.",
-                emptyObjectSchema()));
+                schemaObject(new String[][]{
+                        {"port", "string", "Optional port (serial name, TCP port, SocketCAN, PCAN or slcan:<port>). " +
+                                "With no active connection the command is sent straight to this port without " +
+                                "reading the calibration image; ignored if a connection is already active."}
+                }, new String[]{}, false)));
         tools.add(tool("reboot_to_blt",
                 "Reboot the ECU into the OpenBLT bootloader (send '" + Integration.CMD_REBOOT_OPENBLT + "'). " +
                         "The firmware stops and the serial link drops; the ECU re-enumerates as an OpenBLT " +
                         "device for firmware update. Normal tools will not work until the ECU is power-cycled " +
                         "or new firmware is flashed.",
-                emptyObjectSchema()));
+                schemaObject(new String[][]{
+                        {"port", "string", "Optional port (serial name, TCP port, SocketCAN, PCAN or slcan:<port>). " +
+                                "With no active connection the command is sent straight to this port without " +
+                                "reading the calibration image; ignored if a connection is already active."}
+                }, new String[]{}, false)));
 
         JSONObject result = new JSONObject();
         result.put("tools", tools);
@@ -537,8 +548,8 @@ public class EcuMcpServer {
                 case "import_ini_to_cache": toolResult = com.rusefi.mcp.tools.IniTools.importIniToCache(args); break;
                 case "download_bundle": toolResult = new BundleDownloader().download(args); break;
                 case "update_firmware": toolResult = doUpdateFirmware(args); break;
-                case "reboot":      toolResult = doReboot(Integration.CMD_REBOOT); break;
-                case "reboot_to_blt": toolResult = doReboot(Integration.CMD_REBOOT_OPENBLT); break;
+                case "reboot":      toolResult = doReboot(Integration.CMD_REBOOT, args); break;
+                case "reboot_to_blt": toolResult = doReboot(Integration.CMD_REBOOT_OPENBLT, args); break;
                 default:
                     return toolError("Unknown tool: " + name);
             }
@@ -943,11 +954,41 @@ public class EcuMcpServer {
         @Override public void clear() { }
     }
 
+    private static void sendCommandWithoutSession(String port, String command) throws IOException {
+        IoStream stream = LinkManager.isCanPort(port) ? CanTcpProxy.openCanStream(port) : UiLinkManagerHelper.open(port);
+        if (stream == null) {
+            throw new IOException("Error opening " + port);
+        }
+        try {
+            // On CAN the reader thread answers ISO-TP flow control for the multi-frame command.
+            stream.setInputListener(freshData -> { });
+            stream.sendPacket(BinaryProtocol.getTextCommandBytes(command));
+            // Let the command leave the adapter before the port closes.
+            try {
+                Thread.sleep(300);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        } finally {
+            stream.close();
+        }
+    }
+
     @SuppressWarnings("unchecked")
-    private JSONObject doReboot(String command) throws Exception {
-        LinkManager lm = ensureConnected(null);
-        LuaService.sendCommand(lm, command);
+    private JSONObject doReboot(String command, JSONObject args) throws Exception {
         JSONObject o = new JSONObject();
+        String port = (String) args.get("port");
+        LinkManager live = linkManager;
+        boolean hasSession = borrowedProtocol != null || (live != null && live.isActive());
+        if (!hasSession && port != null) {
+            // A reboot needs no calibration image, and a full connect that fails part way would
+            // keep the reboot from ever being sent. With an explicit port and no session, send
+            // the command over a bare stream, whatever the transport.
+            sendCommandWithoutSession(port, command);
+            o.put("withoutSession", true);
+        } else {
+            LuaService.sendCommand(ensureConnected(null), command);
+        }
         o.put("queued", true);
         o.put("command", command);
         o.put("note", "serial link will drop while the ECU restarts");

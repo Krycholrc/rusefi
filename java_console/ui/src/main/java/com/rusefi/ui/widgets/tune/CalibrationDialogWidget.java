@@ -11,6 +11,7 @@ import com.opensr5.ini.TsStringFunction;
 import com.opensr5.ini.ReadoutModel;
 import com.opensr5.ini.PanelModel;
 import com.opensr5.ini.TableModel;
+import com.opensr5.ini.field.EnumIniField;
 import com.opensr5.ini.field.IniField;
 import com.opensr5.ini.field.OrdinalOutOfRangeException;
 import com.rusefi.core.ISensorHolder;
@@ -195,8 +196,7 @@ public class CalibrationDialogWidget {
         List<String> keys = new ArrayList<>();
         for (Component component : UiUtils.getAllComponents(contentPane)) {
             if (component instanceof JComponent && ((JComponent) component).getClientProperty(FIELD_KEY) != null) {
-                Object slot = ((JComponent) component).getClientProperty(UnburnedRowMark.SLOT);
-                if (slot instanceof JComponent && ((JComponent) slot).isVisible()) {
+                if (UnburnedRowMark.isMarked((JComponent) component)) {
                     keys.add((String) ((JComponent) component).getClientProperty(FIELD_KEY));
                 }
             }
@@ -1232,7 +1232,7 @@ public class CalibrationDialogWidget {
             headerLinkCell = null;
             return;
         }
-        Runnable onChange = () -> {
+        Runnable fieldChange = () -> {
             refreshUnburnedMarks();
             refreshExpressions();
             if ("trigger_type".equalsIgnoreCase(field.getKey()) ||
@@ -1242,6 +1242,13 @@ public class CalibrationDialogWidget {
             }
         };
         Optional<IniField> iniField = iniFileModel.findIniField(field.getKey());
+        // [tag:setting_entry_accept] a value accepted in a text field is its own undo step
+        boolean textEntry = iniField.isPresent() && !(iniField.get() instanceof EnumIniField);
+        Runnable onChange = !textEntry ? fieldChange : () -> {
+            onUndoBoundary.run();
+            fieldChange.run();
+            onUndoBoundary.run();
+        };
         Map<String, String> tooltips = iniFileModel.getTooltips();
         String helpText = tooltips == null ? null : tooltips.get(field.getKey());
         JPanel row = iniField.map(value -> {
